@@ -9,7 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -27,6 +27,7 @@ from app.modules.tenancy_mandates.accounting_ledger import (
     EcritureBloqueeError,
     LigneEcritureInput,
     MoteurEcrituresComptables,
+    generer_fec_lignes,
 )
 from app.modules.tenancy_mandates.audit_adapter import MandateAuditRecorder
 from app.modules.tenancy_mandates.billing_engine import (
@@ -532,6 +533,44 @@ def post_valider_ecriture(
         raise HTTPException(status_code=423, detail=str(exc)) from exc
 
     return JSONResponse(status_code=200, content=ecriture.to_dict())
+
+
+@app.get("/organisations/{organization_id}/fec")
+def get_export_fec(
+    organization_id: UUID,
+    periode: str | None = None,
+) -> Response:
+    org = _service.repository.get_organisation(organization_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organisation introuvable.")
+
+    if periode is not None and (
+        len(periode) != 7
+        or periode[4] != "-"
+        or not periode[:4].isdigit()
+        or not periode[5:].isdigit()
+    ):
+        raise HTTPException(status_code=422, detail="Format de période attendu : YYYY-MM.")
+
+    content, total_debit, total_credit = generer_fec_lignes(
+        conn=_conn,
+        organization_id=organization_id,
+        periode=periode,
+    )
+    suffix = periode if periode else "ALL"
+    filename = f"FEC_{str(organization_id)[:8]}_{suffix}.txt"
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-FEC-Total-Debit": f"{total_debit:.2f}",
+        "X-FEC-Total-Credit": f"{total_credit:.2f}",
+        "X-FEC-Equilibre": "true" if total_debit == total_credit else "false",
+    }
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers=headers,
+    )
 
 
 @app.post("/webhooks/paiement")

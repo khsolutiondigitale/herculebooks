@@ -9,6 +9,32 @@ from uuid import UUID, uuid4
 JOURNAUX_AUTORISES = {"AC", "VE", "BQ", "OD"}
 QUANT_CENT = Decimal("0.01")
 
+FEC_COLONNES = (
+    "JournalCode",
+    "JournalLib",
+    "EcritureNum",
+    "EcritureDate",
+    "CompteNum",
+    "CompteLib",
+    "CompAuxNum",
+    "CompAuxLib",
+    "PieceRef",
+    "PieceDate",
+    "EcritureLib",
+    "Debit",
+    "Credit",
+    "ValidDate",
+    "Montantdevise",
+    "Idevise",
+)
+
+JOURNAUX_LIBELLES = {
+    "AC": "Achats",
+    "VE": "Ventes",
+    "BQ": "Banque",
+    "OD": "Opérations diverses",
+}
+
 
 class ComptabiliteError(Exception):
     """Erreur métier comptable."""
@@ -125,6 +151,10 @@ def _enregistrer_audit(
             action=action,
             details=details,
         )
+
+
+def _fmt_fec_decimal(val: Decimal) -> str:
+    return f"{val.quantize(QUANT_CENT):.2f}".replace(".", ",")
 
 
 class MoteurEcrituresComptables:
@@ -308,3 +338,96 @@ class MoteurEcrituresComptables:
             total_credit=Decimal(str(row[7])),
             lignes=lignes,
         )
+
+
+def generer_fec_lignes(
+    *,
+    conn: Any,
+    organization_id: UUID,
+    periode: str | None = None,
+) -> tuple[str, Decimal, Decimal]:
+    """Génère le contenu FEC (UTF-8, séparateur '|') pour les écritures VALIDEE."""
+    params: list[Any] = [str(organization_id)]
+    filtre_periode = ""
+    if periode:
+        filtre_periode = " AND e.periode = %s"
+        params.append(periode.strip())
+
+    query = f"""
+        SELECT
+            e.id,
+            e.journal_code,
+            e.date_ecriture,
+            e.libelle,
+            e.piece_ref,
+            e.validated_at,
+            l.compte_pcg,
+            l.libelle_ligne,
+            l.debit,
+            l.credit
+        FROM ecritures_comptables e
+        JOIN lignes_ecriture_comptable l
+          ON l.ecriture_id = e.id
+         AND l.organization_id = e.organization_id
+        WHERE e.organization_id = %s
+          AND e.statut = 'VALIDEE'
+          {filtre_periode}
+        ORDER BY e.date_ecriture ASC, e.created_at ASC, l.id ASC
+    """
+
+    with conn.cursor() as cur:
+        cur.execute(query, tuple(params))
+        rows = cur.fetchall()
+
+    total_debit = Decimal("0.00")
+    total_credit = Decimal("0.00")
+    lines_out: list[str] = ["|".join(FEC_COLONNES)]
+
+    for (
+        ecriture_id,
+        journal_code,
+        date_ecriture,
+        libelle,
+        piece_ref,
+        validated_at,
+        compte_pcg,
+        libelle_ligne,
+        debit_raw,
+        credit_raw,
+    ) in rows:
+        debit = Decimal(str(debit_raw)).quantize(QUANT_CENT)
+        credit = Decimal(str(credit_raw)).quantize(QUANT_CENT)
+        total_debit += debit
+        total_credit += credit
+
+        date_str = date_ecriture.strftime("%Y%m%d")
+        valid_str = (
+            validated_at.strftime("%Y%m%d") if validated_at is not None else date_str
+        )
+        journal_lib = JOURNAUX_LIBELLES.get(journal_code, journal_code)
+        ecriture_num = str(ecriture_id).replace("-", "")[:12]
+        piece_str = (piece_ref or ecriture_num).replace("|", " ").strip()
+        ecriture_lib = (libelle_ligne or libelle or "").replace("|", " ").strip()
+        compte_str = str(compte_pcg).strip()
+
+        row_vals = (
+            journal_code,
+            journal_lib,
+            ecriture_num,
+            date_str,
+            compte_str,
+            "",
+            "",
+            "",
+            piece_str,
+            date_str,
+            ecriture_lib,
+            _fmt_fec_decimal(debit),
+            _fmt_fec_decimal(credit),
+            valid_str,
+            "",
+            "EUR",
+        )
+        lines_out.append("|".join(row_vals))
+
+    return "\n".join(lines_out) + "\n", total_debit, total_credit
