@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,11 @@ from app.core.security.webhook_signature import (
     verifier_signature_webhook,
 )
 from app.integrations.entreprise.recherche_gouv import ClientRechercheEntreprises
+from app.modules.tenancy_mandates.accounting_ledger import (
+    EcritureBloqueeError,
+    LigneEcritureInput,
+    MoteurEcrituresComptables,
+)
 from app.modules.tenancy_mandates.audit_adapter import MandateAuditRecorder
 from app.modules.tenancy_mandates.billing_engine import (
     FacturationBloqueeError,
@@ -57,6 +63,22 @@ class WebhookPaiementRequest(BaseModel):
     organization_id: UUID
     type_evenement: str = Field(min_length=1, max_length=64)
     reference_externe: str | None = Field(default=None, max_length=128)
+
+
+class LigneEcritureRequest(BaseModel):
+    compte_pcg: str = Field(min_length=1, max_length=16)
+    debit: Decimal = Field(default=Decimal("0.00"), ge=0)
+    credit: Decimal = Field(default=Decimal("0.00"), ge=0)
+    libelle_ligne: str | None = Field(default=None, max_length=255)
+
+
+class EcritureComptableCreateRequest(BaseModel):
+    journal_code: str = Field(min_length=2, max_length=8)
+    periode: str = Field(pattern=r"^\d{4}-\d{2}$")
+    date_ecriture: date
+    libelle: str = Field(min_length=1, max_length=255)
+    piece_ref: str | None = Field(default=None, max_length=128)
+    lignes: list[LigneEcritureRequest] = Field(min_length=2)
 
 
 def _charger_dotenv() -> None:
@@ -162,6 +184,12 @@ _gestionnaire_webhooks = GestionnaireWebhooksAbonnement(
     postgres_audit=_pg_audit,
 )
 
+_moteur_compta = MoteurEcrituresComptables(
+    conn=_conn,
+    service=_service,
+    postgres_audit=_pg_audit,
+)
+
 _garde = GardeAccesTenant(service=_service)
 _audit_acteur = uuid4()
 _org_demo, _cabinet_demo, _mandat_demo = _initialiser_demo(_conn, _service, _audit_acteur)
@@ -182,6 +210,45 @@ def _headers(
     if x_organization_id:
         headers["X-Organization-Id"] = x_organization_id
     return headers
+
+
+def _verifier_acteur_et_org(
+    *,
+    organization_id: UUID,
+    x_actor_id: str | None,
+    x_organization_id: str | None,
+    x_cabinet_id: str | None = None,
+    exiger_ecriture: bool = False,
+) -> UUID:
+    if not x_actor_id:
+        raise HTTPException(status_code=401, detail="X-Actor-Id requis.")
+    try:
+        acteur_id = UUID(x_actor_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
+
+    if x_organization_id:
+        try:
+            header_org_id = UUID(x_organization_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="X-Organization-Id invalide.") from exc
+        if header_org_id != organization_id:
+            raise HTTPException(status_code=403, detail="X-Organization-Id discordant.")
+
+    if x_cabinet_id:
+        try:
+            cabinet_id = UUID(x_cabinet_id)
+            _service.verifier_mandat_cabinet(
+                organization_id=organization_id,
+                cabinet_id=cabinet_id,
+                exiger_ecriture=exiger_ecriture,
+            )
+        except IsolationViolationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="X-Cabinet-Id invalide.") from exc
+
+    return acteur_id
 
 
 @app.get("/health")
@@ -307,33 +374,13 @@ def patch_profil_tarifaire(
     x_cabinet_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    if not x_actor_id:
-        raise HTTPException(status_code=401, detail="X-Actor-Id requis.")
-    try:
-        acteur_id = UUID(x_actor_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
-
-    if x_organization_id:
-        try:
-            header_org_id = UUID(x_organization_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="X-Organization-Id invalide.") from exc
-        if header_org_id != organization_id:
-            raise HTTPException(status_code=403, detail="X-Organization-Id discordant.")
-
-    if x_cabinet_id:
-        try:
-            cabinet_id = UUID(x_cabinet_id)
-            _service.verifier_mandat_cabinet(
-                organization_id=organization_id,
-                cabinet_id=cabinet_id,
-                exiger_ecriture=True,
-            )
-        except IsolationViolationError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="X-Cabinet-Id invalide.") from exc
+    acteur_id = _verifier_acteur_et_org(
+        organization_id=organization_id,
+        x_actor_id=x_actor_id,
+        x_organization_id=x_organization_id,
+        x_cabinet_id=x_cabinet_id,
+        exiger_ecriture=True,
+    )
 
     try:
         resultat = _service.completer_profil_tarifaire(
@@ -381,19 +428,11 @@ def post_emettre_facture(
     x_actor_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    if not x_actor_id:
-        raise HTTPException(status_code=401, detail="X-Actor-Id requis.")
-    try:
-        acteur_id = UUID(x_actor_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
-
-    if x_organization_id:
-        try:
-            if UUID(x_organization_id) != organization_id:
-                raise HTTPException(status_code=403, detail="X-Organization-Id discordant.")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="X-Organization-Id invalide.") from exc
+    acteur_id = _verifier_acteur_et_org(
+        organization_id=organization_id,
+        x_actor_id=x_actor_id,
+        x_organization_id=x_organization_id,
+    )
 
     try:
         facture = _moteur_facturation.emettre_facture_mensuelle(
@@ -416,6 +455,83 @@ def get_facture(organization_id: UUID, periode: str) -> JSONResponse:
     if facture is None:
         raise HTTPException(status_code=404, detail="Facture introuvable.")
     return JSONResponse(status_code=200, content=facture.to_dict())
+
+
+@app.post("/organisations/{organization_id}/ecritures")
+def post_creer_ecriture(
+    organization_id: UUID,
+    payload: EcritureComptableCreateRequest,
+    x_actor_id: str | None = Header(default=None),
+    x_cabinet_id: str | None = Header(default=None),
+    x_organization_id: str | None = Header(default=None),
+) -> JSONResponse:
+    acteur_id = _verifier_acteur_et_org(
+        organization_id=organization_id,
+        x_actor_id=x_actor_id,
+        x_organization_id=x_organization_id,
+        x_cabinet_id=x_cabinet_id,
+        exiger_ecriture=True,
+    )
+
+    lignes = [
+        LigneEcritureInput(
+            compte_pcg=ligne.compte_pcg,
+            debit=ligne.debit,
+            credit=ligne.credit,
+            libelle_ligne=ligne.libelle_ligne,
+        )
+        for ligne in payload.lignes
+    ]
+
+    try:
+        ecriture = _moteur_compta.creer_ecriture(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            journal_code=payload.journal_code,
+            periode=payload.periode,
+            date_ecriture=payload.date_ecriture,
+            libelle=payload.libelle,
+            lignes=lignes,
+            piece_ref=payload.piece_ref,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EcritureBloqueeError as exc:
+        raise HTTPException(status_code=423, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return JSONResponse(status_code=201, content=ecriture.to_dict())
+
+
+@app.post("/organisations/{organization_id}/ecritures/{ecriture_id}/valider")
+def post_valider_ecriture(
+    organization_id: UUID,
+    ecriture_id: UUID,
+    x_actor_id: str | None = Header(default=None),
+    x_cabinet_id: str | None = Header(default=None),
+    x_organization_id: str | None = Header(default=None),
+) -> JSONResponse:
+    acteur_id = _verifier_acteur_et_org(
+        organization_id=organization_id,
+        x_actor_id=x_actor_id,
+        x_organization_id=x_organization_id,
+        x_cabinet_id=x_cabinet_id,
+        exiger_ecriture=True,
+    )
+
+    try:
+        ecriture = _moteur_compta.valider_ecriture(
+            organization_id=organization_id,
+            ecriture_id=ecriture_id,
+            acteur_id=acteur_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EcritureBloqueeError as exc:
+        raise HTTPException(status_code=423, detail=str(exc)) from exc
+
+    return JSONResponse(status_code=200, content=ecriture.to_dict())
 
 
 @app.post("/webhooks/paiement")

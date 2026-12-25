@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Any
+from uuid import UUID, uuid4
+
+JOURNAUX_AUTORISES = {"AC", "VE", "BQ", "OD"}
+QUANT_CENT = Decimal("0.01")
+
+
+class ComptabiliteError(Exception):
+    """Erreur métier comptable."""
+
+
+class EcritureBloqueeError(ComptabiliteError):
+    """Écriture refusée (dossier gelé, période clôturée ou déséquilibre)."""
+
+
+@dataclass(frozen=True)
+class LigneEcritureInput:
+    compte_pcg: str
+    debit: Decimal = Decimal("0.00")
+    credit: Decimal = Decimal("0.00")
+    libelle_ligne: str | None = None
+
+
+@dataclass(frozen=True)
+class EcritureComptable:
+    id: UUID
+    organization_id: UUID
+    journal_code: str
+    periode: str
+    date_ecriture: date
+    libelle: str
+    piece_ref: str | None
+    statut: str
+    total_debit: Decimal
+    total_credit: Decimal
+    lignes: tuple[LigneEcritureInput, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "organization_id": str(self.organization_id),
+            "journal_code": self.journal_code,
+            "periode": self.periode,
+            "date_ecriture": self.date_ecriture.isoformat(),
+            "libelle": self.libelle,
+            "piece_ref": self.piece_ref,
+            "statut": self.statut,
+            "total_debit": f"{self.total_debit:.2f}",
+            "total_credit": f"{self.total_credit:.2f}",
+            "lignes": [
+                {
+                    "compte_pcg": l.compte_pcg,
+                    "debit": f"{l.debit:.2f}",
+                    "credit": f"{l.credit:.2f}",
+                    "libelle_ligne": l.libelle_ligne,
+                }
+                for l in self.lignes
+            ],
+        }
+
+
+def verifier_equilibre_lignes(lignes: list[LigneEcritureInput]) -> tuple[Decimal, Decimal]:
+    if len(lignes) < 2:
+        raise ValueError("Une écriture comptable exige au moins 2 lignes.")
+
+    total_debit = Decimal("0.00")
+    total_credit = Decimal("0.00")
+
+    for ligne in lignes:
+        compte = ligne.compte_pcg.strip()
+        if not compte or not compte.isdigit():
+            raise ValueError(f"Compte PCG invalide : {ligne.compte_pcg!r}.")
+        debit = ligne.debit.quantize(QUANT_CENT)
+        credit = ligne.credit.quantize(QUANT_CENT)
+        if debit < 0 or credit < 0:
+            raise ValueError("Débit et crédit doivent être positifs ou nuls.")
+        if (debit > 0 and credit > 0) or (debit == 0 and credit == 0):
+            raise ValueError("Chaque ligne doit avoir soit un débit > 0, soit un crédit > 0.")
+        total_debit += debit
+        total_credit += credit
+
+    if total_debit != total_credit:
+        raise EcritureBloqueeError(
+            f"Écriture déséquilibrée : débit={total_debit:.2f} != crédit={total_credit:.2f}."
+        )
+    return total_debit, total_credit
+
+
+class MoteurEcrituresComptables:
+    def __init__(
+        self,
+        *,
+        conn: Any,
+        service: Any,
+        postgres_audit: Any | None = None,
+    ) -> None:
+        self.conn = conn
+        self.service = service
+        self.postgres_audit = postgres_audit
+
+    def _verifier_dossier_modifiable(self, organization_id: UUID) -> None:
+        org = self.service.repository.get_organisation(organization_id)
+        if org is None:
+            raise LookupError("Organisation introuvable.")
+        statut_dossier = getattr(org, "statut_dossier", "actif")
+        if statut_dossier in {"lecture_gel_ecriture", "gele", "cloture"}:
+            raise EcritureBloqueeError(
+                f"Écriture bloquée : dossier en statut {statut_dossier!r}."
+            )
+
+    def creer_ecriture(
+        self,
+        *,
+        organization_id: UUID,
+        acteur_id: UUID,
+        journal_code: str,
+        periode: str,
+        date_ecriture: date,
+        libelle: str,
+        lignes: list[LigneEcritureInput],
+        piece_ref: str | None = None,
+    ) -> EcritureComptable:
+        journal = journal_code.strip().upper()
+        if journal not in JOURNAUX_AUTORISES:
+            raise ValueError(f"Journal invalide : {journal_code!r}.")
+        self._verifier_dossier_modifiable(organization_id)
+        total_debit, total_credit = verifier_equilibre_lignes(lignes)
+
+        ecriture_id = uuid4()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ecritures_comptables (
+                    id, organization_id, journal_code, periode, date_ecriture,
+                    libelle, piece_ref, statut, total_debit, total_credit, created_by
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'BROUILLARD', %s, %s, %s)
+                """,
+                (
+                    str(ecriture_id),
+                    str(organization_id),
+                    journal,
+                    periode,
+                    date_ecriture,
+                    libelle.strip(),
+                    piece_ref,
+                    total_debit,
+                    total_credit,
+                    str(acteur_id),
+                ),
+            )
+            for ligne in lignes:
+                cur.execute(
+                    """
+                    INSERT INTO lignes_ecriture_comptable (
+                        id, ecriture_id, organization_id, compte_pcg, libelle_ligne, debit, credit
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        str(uuid4()),
+                        str(ecriture_id),
+                        str(organization_id),
+                        ligne.compte_pcg.strip(),
+                        ligne.libelle_ligne,
+                        ligne.debit.quantize(QUANT_CENT),
+                        ligne.credit.quantize(QUANT_CENT),
+                    ),
+                )
+
+        if self.postgres_audit is not None:
+            self.postgres_audit.enregistrer(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                action="COMPTA_ECRITURE_CREEE",
+                details={
+                    "ecriture_id": str(ecriture_id),
+                    "journal_code": journal,
+                    "periode": periode,
+                    "total": f"{total_debit:.2f}",
+                },
+            )
+
+        return EcritureComptable(
+            id=ecriture_id,
+            organization_id=organization_id,
+            journal_code=journal,
+            periode=periode,
+            date_ecriture=date_ecriture,
+            libelle=libelle.strip(),
+            piece_ref=piece_ref,
+            statut="BROUILLARD",
+            total_debit=total_debit,
+            total_credit=total_credit,
+            lignes=tuple(lignes),
+        )
+
+    def valider_ecriture(
+        self,
+        *,
+        organization_id: UUID,
+        ecriture_id: UUID,
+        acteur_id: UUID,
+    ) -> EcritureComptable:
+        self._verifier_dossier_modifiable(organization_id)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ecritures_comptables
+                SET statut = 'VALIDEE', validated_by = %s, validated_at = NOW()
+                WHERE id = %s AND organization_id = %s
+                RETURNING journal_code, periode, date_ecriture, libelle, piece_ref,
+                          statut, total_debit, total_credit
+                """,
+                (str(acteur_id), str(ecriture_id), str(organization_id)),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise LookupError("Écriture comptable introuvable.")
+
+            cur.execute(
+                """
+                SELECT compte_pcg, libelle_ligne, debit, credit
+                FROM lignes_ecriture_comptable
+                WHERE ecriture_id = %s AND organization_id = %s
+                """,
+                (str(ecriture_id), str(organization_id)),
+            )
+            lignes_rows = cur.fetchall()
+
+        if self.postgres_audit is not None:
+            self.postgres_audit.enregistrer(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                action="COMPTA_ECRITURE_VALIDEE",
+                details={"ecriture_id": str(ecriture_id), "periode": row[1]},
+            )
+
+        lignes = tuple(
+            LigneEcritureInput(
+                compte_pcg=r[0],
+                libelle_ligne=r[1],
+                debit=Decimal(str(r[2])),
+                credit=Decimal(str(r[3])),
+            )
+            for r in lignes_rows
+        )
+        return EcritureComptable(
+            id=ecriture_id,
+            organization_id=organization_id,
+            journal_code=row[0],
+            periode=row[1],
+            date_ecriture=row[2],
+            libelle=row[3],
+            piece_ref=row[4],
+            statut=row[5],
+            total_debit=Decimal(str(row[6])),
+            total_credit=Decimal(str(row[7])),
+            lignes=lignes,
+        )
