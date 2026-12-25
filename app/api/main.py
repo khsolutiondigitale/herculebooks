@@ -21,6 +21,7 @@ from app.core.security.webhook_signature import (
     WebhookSignatureError,
     verifier_signature_webhook,
 )
+from app.integrations.entreprise.recherche_gouv import ClientRechercheEntreprises
 from app.modules.tenancy_mandates.audit_adapter import MandateAuditRecorder
 from app.modules.tenancy_mandates.billing_engine import (
     FacturationBloqueeError,
@@ -133,6 +134,7 @@ if not _database_url:
 
 _webhook_signing_secret = os.environ.get("WEBHOOK_SIGNING_SECRET", "").strip()
 _webhook_tolerance_secondes = int(os.environ.get("WEBHOOK_MAX_AGE_SECONDS", "300"))
+_client_entreprises = ClientRechercheEntreprises(timeout_secondes=3.0)
 
 _conn = psycopg.connect(_database_url, autocommit=True)
 _repository = PostgresMandateRepository(conn=_conn)
@@ -191,6 +193,39 @@ def health() -> dict[str, str]:
         "demo_cabinet_id": str(_cabinet_demo.id),
         "demo_actor_id": str(_audit_acteur),
     }
+
+
+@app.get("/entreprises/{siret}/enrichir")
+def get_enrichir_entreprise(
+    siret: str,
+    x_actor_id: str | None = Header(default=None),
+) -> JSONResponse:
+    if not x_actor_id:
+        raise HTTPException(status_code=401, detail="X-Actor-Id requis.")
+    try:
+        UUID(x_actor_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
+
+    info = _client_entreprises.rechercher_par_siret(siret)
+    if info is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Entreprise introuvable ou service externe indisponible.",
+        )
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "siret": info.siret,
+            "siren": info.siren,
+            "raison_sociale": info.raison_sociale,
+            "forme_juridique": info.forme_juridique,
+            "tranche_effectif": info.tranche_effectif,
+            "etat_administratif": info.etat_administratif,
+            "source": info.source,
+        },
+    )
 
 
 @app.get("/organisations/{organization_id}/dossier")
