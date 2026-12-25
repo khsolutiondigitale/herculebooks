@@ -675,6 +675,7 @@ def get_grand_livre(
     organization_id: UUID,
     periode: str | None = None,
     compte_pcg: str | None = None,
+    journal_code: str | None = None,
     inclure_brouillard: bool = False,
     format: str = "json",
 ) -> Response:
@@ -682,6 +683,8 @@ def get_grand_livre(
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
     _valider_periode(periode)
+    if journal_code is not None and journal_code.strip().upper() not in JOURNAUX_AUTORISES:
+        raise HTTPException(status_code=400, detail="Journal invalide.")
     fmt = _valider_format_export(format)
 
     payload = calculer_grand_livre(
@@ -689,12 +692,14 @@ def get_grand_livre(
         organization_id=organization_id,
         periode=periode,
         compte_pcg=compte_pcg,
+        journal_code=journal_code,
         inclure_brouillard=inclure_brouillard,
     )
     if fmt == "csv":
         suffix = periode if periode else "ALL"
         cpt_suffix = f"_{compte_pcg.strip()}" if compte_pcg else ""
-        filename = f"GRAND_LIVRE_{str(organization_id)[:8]}_{suffix}{cpt_suffix}.csv"
+        j_suffix = f"_{journal_code.strip().upper()}" if journal_code else ""
+        filename = f"GRAND_LIVRE_{str(organization_id)[:8]}_{suffix}{cpt_suffix}{j_suffix}.csv"
         return Response(
             content=formater_grand_livre_csv(payload).encode("utf-8"),
             media_type="text/csv; charset=utf-8",

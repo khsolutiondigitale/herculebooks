@@ -229,6 +229,7 @@ class MoteurEcrituresComptables:
         }
 
     def cloturer_periode(
+        self,
         *,
         organization_id: UUID,
         periode: str,
@@ -386,6 +387,7 @@ class MoteurEcrituresComptables:
         )
 
     def valider_ecriture(
+        self,
         *,
         organization_id: UUID,
         ecriture_id: UUID,
@@ -801,6 +803,7 @@ def calculer_grand_livre(
     organization_id: UUID,
     periode: str | None = None,
     compte_pcg: str | None = None,
+    journal_code: str | None = None,
     inclure_brouillard: bool = False,
 ) -> dict[str, Any]:
     """Retourne le grand livre groupé par compte PCG avec solde cumulé."""
@@ -815,6 +818,9 @@ def calculer_grand_livre(
     if compte_pcg:
         clauses.append("l.compte_pcg = %s")
         params.append(compte_pcg.strip())
+    if journal_code:
+        clauses.append("e.journal_code = %s")
+        params.append(journal_code.strip().upper())
 
     where_sql = " AND ".join(clauses)
     with conn.cursor() as cur:
@@ -906,6 +912,7 @@ def calculer_grand_livre(
         "organization_id": str(organization_id),
         "periode": periode,
         "compte_pcg": compte_pcg.strip() if compte_pcg else None,
+        "journal_code": journal_code.strip().upper() if journal_code else None,
         "inclure_brouillard": inclure_brouillard,
         "comptes": comptes_out,
     }
