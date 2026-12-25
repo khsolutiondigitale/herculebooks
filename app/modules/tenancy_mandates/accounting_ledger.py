@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -635,6 +637,41 @@ def calculer_balance_generale(
     }
 
 
+def formater_balance_csv(balance: dict[str, Any]) -> str:
+    """Sérialise une balance générale en CSV UTF-8 (séparateur ';')."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";", lineterminator="\n")
+    writer.writerow(
+        [
+            "ComptePCG",
+            "TotalDebit",
+            "TotalCredit",
+            "SoldeDebiteur",
+            "SoldeCrediteur",
+        ]
+    )
+    for cpt in balance["comptes"]:
+        writer.writerow(
+            [
+                cpt["compte_pcg"],
+                cpt["total_debit"].replace(".", ","),
+                cpt["total_credit"].replace(".", ","),
+                cpt["solde_debiteur"].replace(".", ","),
+                cpt["solde_crediteur"].replace(".", ","),
+            ]
+        )
+    writer.writerow(
+        [
+            "TOTAL",
+            balance["total_debit"].replace(".", ","),
+            balance["total_credit"].replace(".", ","),
+            balance["total_solde_debiteur"].replace(".", ","),
+            balance["total_solde_crediteur"].replace(".", ","),
+        ]
+    )
+    return "\ufeff" + buf.getvalue()
+
+
 def calculer_synthese_etats_financiers(
     *,
     conn: Any,
@@ -708,6 +745,56 @@ def calculer_synthese_etats_financiers(
             for classe, vals in detail_classes.items()
         },
     }
+
+
+def formater_synthese_csv(synthese: dict[str, Any]) -> str:
+    """Sérialise la synthèse Compte de Résultat / Bilan en CSV UTF-8 (séparateur ';')."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";", lineterminator="\n")
+    writer.writerow(["Section", "Rubrique", "Montant", "Detail"])
+
+    cdr = synthese["compte_de_resultat"]
+    writer.writerow(["COMPTE_DE_RESULTAT", "Charges (Classe 6)", cdr["charges"].replace(".", ","), ""])
+    writer.writerow(["COMPTE_DE_RESULTAT", "Produits (Classe 7)", cdr["produits"].replace(".", ","), ""])
+    writer.writerow(
+        [
+            "COMPTE_DE_RESULTAT",
+            "Resultat Net",
+            cdr["resultat_net"].replace(".", ","),
+            cdr["type_resultat"],
+        ]
+    )
+
+    bilan = synthese["bilan"]
+    writer.writerow(["BILAN", "Actif (Classes 2-5)", bilan["actif"].replace(".", ","), ""])
+    writer.writerow(
+        [
+            "BILAN",
+            "Passif hors resultat (Classe 1)",
+            bilan["passif_hors_resultat"].replace(".", ","),
+            "",
+        ]
+    )
+    writer.writerow(
+        [
+            "BILAN",
+            "Passif avec resultat",
+            bilan["passif_avec_resultat"].replace(".", ","),
+            f"Ecart={bilan['ecart_bilan'].replace('.', ',')}",
+        ]
+    )
+
+    for classe, vals in synthese["classes_pcg"].items():
+        writer.writerow(
+            [
+                "CLASSE_PCG",
+                f"Classe {classe}",
+                vals["debit"].replace(".", ","),
+                f"Credit={vals['credit'].replace('.', ',')}",
+            ]
+        )
+
+    return "\ufeff" + buf.getvalue()
 
 
 def calculer_grand_livre(

@@ -32,6 +32,8 @@ from app.modules.tenancy_mandates.accounting_ledger import (
     calculer_balance_generale,
     calculer_grand_livre,
     calculer_synthese_etats_financiers,
+    formater_balance_csv,
+    formater_synthese_csv,
     generer_fec_lignes,
     lister_ecritures,
 )
@@ -266,6 +268,13 @@ def _valider_periode(periode: str | None) -> None:
         or not periode[5:].isdigit()
     ):
         raise HTTPException(status_code=422, detail="Format de période attendu : YYYY-MM.")
+
+
+def _valider_format_export(fmt: str) -> str:
+    val = fmt.strip().lower()
+    if val not in {"json", "csv"}:
+        raise HTTPException(status_code=422, detail="Format attendu : json ou csv.")
+    return val
 
 
 @app.get("/health")
@@ -632,11 +641,13 @@ def get_balance_generale(
     organization_id: UUID,
     periode: str | None = None,
     inclure_brouillard: bool = False,
-) -> JSONResponse:
+    format: str = "json",
+) -> Response:
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
     _valider_periode(periode)
+    fmt = _valider_format_export(format)
 
     payload = calculer_balance_generale(
         conn=_conn,
@@ -644,6 +655,17 @@ def get_balance_generale(
         periode=periode,
         inclure_brouillard=inclure_brouillard,
     )
+    if fmt == "csv":
+        suffix = periode if periode else "ALL"
+        filename = f"BALANCE_{str(organization_id)[:8]}_{suffix}.csv"
+        return Response(
+            content=formater_balance_csv(payload).encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Balance-Equilibre": "true" if payload["equilibre"] else "false",
+            },
+        )
     return JSONResponse(status_code=200, content=payload)
 
 
@@ -674,11 +696,13 @@ def get_synthese_etats_financiers(
     organization_id: UUID,
     periode: str | None = None,
     inclure_brouillard: bool = False,
-) -> JSONResponse:
+    format: str = "json",
+) -> Response:
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
     _valider_periode(periode)
+    fmt = _valider_format_export(format)
 
     payload = calculer_synthese_etats_financiers(
         conn=_conn,
@@ -686,6 +710,16 @@ def get_synthese_etats_financiers(
         periode=periode,
         inclure_brouillard=inclure_brouillard,
     )
+    if fmt == "csv":
+        suffix = periode if periode else "ALL"
+        filename = f"SYNTHESE_{str(organization_id)[:8]}_{suffix}.csv"
+        return Response(
+            content=formater_synthese_csv(payload).encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
     return JSONResponse(status_code=200, content=payload)
 
 
