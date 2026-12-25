@@ -91,6 +91,42 @@ def verifier_equilibre_lignes(lignes: list[LigneEcritureInput]) -> tuple[Decimal
     return total_debit, total_credit
 
 
+def _enregistrer_audit(
+    audit_target: Any,
+    *,
+    organization_id: UUID,
+    acteur_id: UUID,
+    action: str,
+    details: dict[str, Any],
+) -> None:
+    if audit_target is None:
+        return
+    if hasattr(audit_target, "enregistrer"):
+        audit_target.enregistrer(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            action=action,
+            details=details,
+        )
+        return
+    if hasattr(audit_target, "record"):
+        audit_target.record(
+            organization_id=organization_id,
+            actor_id=acteur_id,
+            action=action,
+            payload=details,
+        )
+        return
+    journal = getattr(audit_target, "journal", None)
+    if journal is not None and hasattr(journal, "append"):
+        journal.append(
+            organization_id=organization_id,
+            actor_id=acteur_id,
+            action=action,
+            details=details,
+        )
+
+
 class MoteurEcrituresComptables:
     def __init__(
         self,
@@ -173,18 +209,18 @@ class MoteurEcrituresComptables:
                     ),
                 )
 
-        if self.postgres_audit is not None:
-            self.postgres_audit.enregistrer(
-                organization_id=organization_id,
-                acteur_id=acteur_id,
-                action="COMPTA_ECRITURE_CREEE",
-                details={
-                    "ecriture_id": str(ecriture_id),
-                    "journal_code": journal,
-                    "periode": periode,
-                    "total": f"{total_debit:.2f}",
-                },
-            )
+        _enregistrer_audit(
+            self.postgres_audit,
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            action="COMPTA_ECRITURE_CREEE",
+            details={
+                "ecriture_id": str(ecriture_id),
+                "journal_code": journal,
+                "periode": periode,
+                "total": f"{total_debit:.2f}",
+            },
+        )
 
         return EcritureComptable(
             id=ecriture_id,
@@ -213,7 +249,7 @@ class MoteurEcrituresComptables:
                 """
                 UPDATE ecritures_comptables
                 SET statut = 'VALIDEE', validated_by = %s, validated_at = NOW()
-                WHERE id = %s AND organization_id = %s
+                WHERE id = %s AND organization_id = %s AND statut = 'BROUILLARD'
                 RETURNING journal_code, periode, date_ecriture, libelle, piece_ref,
                           statut, total_debit, total_credit
                 """,
@@ -221,7 +257,16 @@ class MoteurEcrituresComptables:
             )
             row = cur.fetchone()
             if row is None:
-                raise LookupError("Écriture comptable introuvable.")
+                cur.execute(
+                    "SELECT statut FROM ecritures_comptables WHERE id = %s AND organization_id = %s",
+                    (str(ecriture_id), str(organization_id)),
+                )
+                existing = cur.fetchone()
+                if existing is None:
+                    raise LookupError("Écriture comptable introuvable.")
+                raise EcritureBloqueeError(
+                    f"Écriture déjà en statut {existing[0]!r} : validation impossible."
+                )
 
             cur.execute(
                 """
@@ -233,13 +278,13 @@ class MoteurEcrituresComptables:
             )
             lignes_rows = cur.fetchall()
 
-        if self.postgres_audit is not None:
-            self.postgres_audit.enregistrer(
-                organization_id=organization_id,
-                acteur_id=acteur_id,
-                action="COMPTA_ECRITURE_VALIDEE",
-                details={"ecriture_id": str(ecriture_id), "periode": row[1]},
-            )
+        _enregistrer_audit(
+            self.postgres_audit,
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            action="COMPTA_ECRITURE_VALIDEE",
+            details={"ecriture_id": str(ecriture_id), "periode": row[1]},
+        )
 
         lignes = tuple(
             LigneEcritureInput(

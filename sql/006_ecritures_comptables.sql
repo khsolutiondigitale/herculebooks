@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS ecritures_comptables (
     id UUID PRIMARY KEY,
     organization_id UUID NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
     journal_code VARCHAR(8) NOT NULL CHECK (journal_code IN ('AC', 'VE', 'BQ', 'OD')),
-    periode VARCHAR(7) NOT NULL, -- YYYY-MM
+    periode VARCHAR(7) NOT NULL,
     date_ecriture DATE NOT NULL,
     libelle VARCHAR(255) NOT NULL,
     piece_ref VARCHAR(128),
