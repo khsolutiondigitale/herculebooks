@@ -9,6 +9,28 @@ def test_cloture_refusee_si_brouillon_puis_ok_et_bloque_423():
     headers = {"X-Actor-Id": str(api_main._audit_acteur)}
     periode = "2026-10"
 
+    # Réouvre la période si un run précédent l'a laissée clôturée
+    with api_main._conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM periodes_comptables WHERE organization_id = %s AND periode = %s",
+            (str(org_id), periode),
+        )
+        cur.execute(
+            """
+            DELETE FROM lignes_ecriture_comptable
+            WHERE organization_id = %s
+              AND ecriture_id IN (
+                  SELECT id FROM ecritures_comptables
+                  WHERE organization_id = %s AND periode = %s
+              )
+            """,
+            (str(org_id), str(org_id), periode),
+        )
+        cur.execute(
+            "DELETE FROM ecritures_comptables WHERE organization_id = %s AND periode = %s",
+            (str(org_id), periode),
+        )
+
     # 1. Créer un brouillon sur 2026-10
     r_draft = client.post(
         f"/organisations/{org_id}/ecritures",
@@ -36,10 +58,13 @@ def test_cloture_refusee_si_brouillon_puis_ok_et_bloque_423():
     assert r_clot_ko.status_code == 423
 
     # 3. Valider l'écriture -> clôture OK (200)
-    assert client.post(
-        f"/organisations/{org_id}/ecritures/{ecriture_id}/valider",
-        headers=headers,
-    ).status_code == 200
+    assert (
+        client.post(
+            f"/organisations/{org_id}/ecritures/{ecriture_id}/valider",
+            headers=headers,
+        ).status_code
+        == 200
+    )
 
     r_clot_ok = client.post(
         f"/organisations/{org_id}/periodes/{periode}/cloturer",

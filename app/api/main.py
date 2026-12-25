@@ -29,6 +29,8 @@ from app.modules.tenancy_mandates.accounting_ledger import (
     LigneEcritureInput,
     MoteurEcrituresComptables,
     STATUTS_AUTORISES,
+    calculer_balance_generale,
+    calculer_grand_livre,
     generer_fec_lignes,
     lister_ecritures,
 )
@@ -622,6 +624,48 @@ def post_cloturer_periode(
         raise HTTPException(status_code=423, detail=str(exc)) from exc
 
     return JSONResponse(status_code=200, content=etat)
+
+
+@app.get("/organisations/{organization_id}/balance")
+def get_balance_generale(
+    organization_id: UUID,
+    periode: str | None = None,
+    inclure_brouillard: bool = False,
+) -> JSONResponse:
+    org = _service.repository.get_organisation(organization_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organisation introuvable.")
+    _valider_periode(periode)
+
+    payload = calculer_balance_generale(
+        conn=_conn,
+        organization_id=organization_id,
+        periode=periode,
+        inclure_brouillard=inclure_brouillard,
+    )
+    return JSONResponse(status_code=200, content=payload)
+
+
+@app.get("/organisations/{organization_id}/grand-livre")
+def get_grand_livre(
+    organization_id: UUID,
+    periode: str | None = None,
+    compte_pcg: str | None = None,
+    inclure_brouillard: bool = False,
+) -> JSONResponse:
+    org = _service.repository.get_organisation(organization_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organisation introuvable.")
+    _valider_periode(periode)
+
+    payload = calculer_grand_livre(
+        conn=_conn,
+        organization_id=organization_id,
+        periode=periode,
+        compte_pcg=compte_pcg,
+        inclure_brouillard=inclure_brouillard,
+    )
+    return JSONResponse(status_code=200, content=payload)
 
 
 @app.get("/organisations/{organization_id}/fec")

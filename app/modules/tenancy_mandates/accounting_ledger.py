@@ -557,6 +557,200 @@ def lister_ecritures(
     return result
 
 
+def calculer_balance_generale(
+    *,
+    conn: Any,
+    organization_id: UUID,
+    periode: str | None = None,
+    inclure_brouillard: bool = False,
+) -> dict[str, Any]:
+    """Agrège débit, crédit et soldes par compte PCG."""
+    clauses = ["e.organization_id = %s"]
+    params: list[Any] = [str(organization_id)]
+
+    if not inclure_brouillard:
+        clauses.append("e.statut = 'VALIDEE'")
+    if periode:
+        clauses.append("e.periode = %s")
+        params.append(periode.strip())
+
+    where_sql = " AND ".join(clauses)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                l.compte_pcg,
+                COALESCE(SUM(l.debit), 0) AS total_debit,
+                COALESCE(SUM(l.credit), 0) AS total_credit
+            FROM ecritures_comptables e
+            JOIN lignes_ecriture_comptable l
+              ON l.ecriture_id = e.id
+             AND l.organization_id = e.organization_id
+            WHERE {where_sql}
+            GROUP BY l.compte_pcg
+            ORDER BY l.compte_pcg ASC
+            """,
+            tuple(params),
+        )
+        rows = cur.fetchall()
+
+    comptes: list[dict[str, Any]] = []
+    somme_debit = Decimal("0.00")
+    somme_credit = Decimal("0.00")
+    somme_solde_deb = Decimal("0.00")
+    somme_solde_cred = Decimal("0.00")
+
+    for compte_pcg, deb_raw, cred_raw in rows:
+        deb = Decimal(str(deb_raw)).quantize(QUANT_CENT)
+        cred = Decimal(str(cred_raw)).quantize(QUANT_CENT)
+        diff = deb - cred
+        solde_deb = diff if diff > 0 else Decimal("0.00")
+        solde_cred = (-diff) if diff < 0 else Decimal("0.00")
+
+        somme_debit += deb
+        somme_credit += cred
+        somme_solde_deb += solde_deb
+        somme_solde_cred += solde_cred
+
+        comptes.append(
+            {
+                "compte_pcg": str(compte_pcg),
+                "total_debit": f"{deb:.2f}",
+                "total_credit": f"{cred:.2f}",
+                "solde_debiteur": f"{solde_deb:.2f}",
+                "solde_crediteur": f"{solde_cred:.2f}",
+            }
+        )
+
+    return {
+        "organization_id": str(organization_id),
+        "periode": periode,
+        "inclure_brouillard": inclure_brouillard,
+        "comptes": comptes,
+        "total_debit": f"{somme_debit:.2f}",
+        "total_credit": f"{somme_credit:.2f}",
+        "total_solde_debiteur": f"{somme_solde_deb:.2f}",
+        "total_solde_crediteur": f"{somme_solde_cred:.2f}",
+        "equilibre": somme_debit == somme_credit,
+    }
+
+
+def calculer_grand_livre(
+    *,
+    conn: Any,
+    organization_id: UUID,
+    periode: str | None = None,
+    compte_pcg: str | None = None,
+    inclure_brouillard: bool = False,
+) -> dict[str, Any]:
+    """Retourne le grand livre groupé par compte PCG avec solde cumulé."""
+    clauses = ["e.organization_id = %s"]
+    params: list[Any] = [str(organization_id)]
+
+    if not inclure_brouillard:
+        clauses.append("e.statut = 'VALIDEE'")
+    if periode:
+        clauses.append("e.periode = %s")
+        params.append(periode.strip())
+    if compte_pcg:
+        clauses.append("l.compte_pcg = %s")
+        params.append(compte_pcg.strip())
+
+    where_sql = " AND ".join(clauses)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                l.compte_pcg,
+                e.id,
+                e.date_ecriture,
+                e.periode,
+                e.journal_code,
+                e.piece_ref,
+                e.statut,
+                COALESCE(l.libelle_ligne, e.libelle) AS libelle,
+                l.debit,
+                l.credit
+            FROM ecritures_comptables e
+            JOIN lignes_ecriture_comptable l
+              ON l.ecriture_id = e.id
+             AND l.organization_id = e.organization_id
+            WHERE {where_sql}
+            ORDER BY l.compte_pcg ASC, e.date_ecriture ASC, e.created_at ASC, l.id ASC
+            """,
+            tuple(params),
+        )
+        rows = cur.fetchall()
+
+    groupes: dict[str, dict[str, Any]] = {}
+    soldes_courants: dict[str, Decimal] = {}
+
+    for (
+        cpt,
+        eid,
+        dt,
+        per,
+        j_code,
+        piece_ref,
+        st,
+        lib,
+        deb_raw,
+        cred_raw,
+    ) in rows:
+        cpt_str = str(cpt)
+        deb = Decimal(str(deb_raw)).quantize(QUANT_CENT)
+        cred = Decimal(str(cred_raw)).quantize(QUANT_CENT)
+
+        if cpt_str not in groupes:
+            soldes_courants[cpt_str] = Decimal("0.00")
+            groupes[cpt_str] = {
+                "compte_pcg": cpt_str,
+                "total_debit": Decimal("0.00"),
+                "total_credit": Decimal("0.00"),
+                "solde_final": Decimal("0.00"),
+                "mouvements": [],
+            }
+
+        soldes_courants[cpt_str] += deb - cred
+        grp = groupes[cpt_str]
+        grp["total_debit"] += deb
+        grp["total_credit"] += cred
+        grp["solde_final"] = soldes_courants[cpt_str]
+        grp["mouvements"].append(
+            {
+                "ecriture_id": str(eid),
+                "date_ecriture": dt.isoformat(),
+                "periode": per,
+                "journal_code": j_code,
+                "piece_ref": piece_ref,
+                "statut": st,
+                "libelle": lib,
+                "debit": f"{deb:.2f}",
+                "credit": f"{cred:.2f}",
+                "solde_cumule": f"{soldes_courants[cpt_str]:.2f}",
+            }
+        )
+
+    comptes_out = [
+        {
+            "compte_pcg": g["compte_pcg"],
+            "total_debit": f"{g['total_debit']:.2f}",
+            "total_credit": f"{g['total_credit']:.2f}",
+            "solde_final": f"{g['solde_final']:.2f}",
+            "mouvements": g["mouvements"],
+        }
+        for g in groupes.values()
+    ]
+
+    return {
+        "organization_id": str(organization_id),
+        "periode": periode,
+        "compte_pcg": compte_pcg.strip() if compte_pcg else None,
+        "inclure_brouillard": inclure_brouillard,
+        "comptes": comptes_out,
+    }
+
+
 def generer_fec_lignes(
     *,
     conn: Any,
