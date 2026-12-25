@@ -33,6 +33,7 @@ from app.modules.tenancy_mandates.accounting_ledger import (
     calculer_grand_livre,
     calculer_synthese_etats_financiers,
     formater_balance_csv,
+    formater_grand_livre_csv,
     formater_synthese_csv,
     generer_fec_lignes,
     lister_ecritures,
@@ -675,11 +676,13 @@ def get_grand_livre(
     periode: str | None = None,
     compte_pcg: str | None = None,
     inclure_brouillard: bool = False,
-) -> JSONResponse:
+    format: str = "json",
+) -> Response:
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
     _valider_periode(periode)
+    fmt = _valider_format_export(format)
 
     payload = calculer_grand_livre(
         conn=_conn,
@@ -688,6 +691,17 @@ def get_grand_livre(
         compte_pcg=compte_pcg,
         inclure_brouillard=inclure_brouillard,
     )
+    if fmt == "csv":
+        suffix = periode if periode else "ALL"
+        cpt_suffix = f"_{compte_pcg.strip()}" if compte_pcg else ""
+        filename = f"GRAND_LIVRE_{str(organization_id)[:8]}_{suffix}{cpt_suffix}.csv"
+        return Response(
+            content=formater_grand_livre_csv(payload).encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
     return JSONResponse(status_code=200, content=payload)
 
 

@@ -229,7 +229,6 @@ class MoteurEcrituresComptables:
         }
 
     def cloturer_periode(
-        self,
         *,
         organization_id: UUID,
         periode: str,
@@ -387,7 +386,6 @@ class MoteurEcrituresComptables:
         )
 
     def valider_ecriture(
-        self,
         *,
         organization_id: UUID,
         ecriture_id: UUID,
@@ -911,6 +909,43 @@ def calculer_grand_livre(
         "inclure_brouillard": inclure_brouillard,
         "comptes": comptes_out,
     }
+
+
+def formater_grand_livre_csv(grand_livre: dict[str, Any]) -> str:
+    """Sérialise un grand livre en CSV UTF-8 (séparateur ';')."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";", lineterminator="\n")
+    writer.writerow(
+        [
+            "ComptePCG",
+            "DateEcriture",
+            "Periode",
+            "Journal",
+            "PieceRef",
+            "Statut",
+            "Libelle",
+            "Debit",
+            "Credit",
+            "SoldeCumule",
+        ]
+    )
+    for cpt in grand_livre["comptes"]:
+        for mvt in cpt["mouvements"]:
+            writer.writerow(
+                [
+                    cpt["compte_pcg"],
+                    mvt["date_ecriture"],
+                    mvt["periode"],
+                    mvt["journal_code"],
+                    mvt["piece_ref"] or "",
+                    mvt["statut"],
+                    mvt["libelle"],
+                    mvt["debit"].replace(".", ","),
+                    mvt["credit"].replace(".", ","),
+                    mvt["solde_cumule"].replace(".", ","),
+                ]
+            )
+    return "\ufeff" + buf.getvalue()
 
 
 def generer_fec_lignes(
