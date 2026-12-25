@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 JOURNAUX_AUTORISES = {"AC", "VE", "BQ", "OD"}
 STATUTS_AUTORISES = {"BROUILLARD", "VALIDEE"}
+STATUTS_PERIODE = {"OUVERTE", "CLOTUREE"}
 QUANT_CENT = Decimal("0.01")
 
 FEC_COLONNES = (
@@ -180,6 +181,121 @@ class MoteurEcrituresComptables:
                 f"Écriture bloquée : dossier en statut {statut_dossier!r}."
             )
 
+    def _verifier_periode_ouverte(self, organization_id: UUID, periode: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT statut
+                FROM periodes_comptables
+                WHERE organization_id = %s AND periode = %s
+                """,
+                (str(organization_id), periode.strip()),
+            )
+            row = cur.fetchone()
+        if row is not None and row[0] == "CLOTUREE":
+            raise EcritureBloqueeError(
+                f"Période {periode!r} clôturée : opération comptable interdite."
+            )
+
+    def statut_periode(self, *, organization_id: UUID, periode: str) -> dict[str, Any]:
+        self._verifier_dossier_modifiable(organization_id)
+        per = periode.strip()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT statut, cloturee_par, cloturee_at
+                FROM periodes_comptables
+                WHERE organization_id = %s AND periode = %s
+                """,
+                (str(organization_id), per),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return {
+                "organization_id": str(organization_id),
+                "periode": per,
+                "statut": "OUVERTE",
+                "cloturee_par": None,
+                "cloturee_at": None,
+            }
+        return {
+            "organization_id": str(organization_id),
+            "periode": per,
+            "statut": row[0],
+            "cloturee_par": str(row[1]) if row[1] is not None else None,
+            "cloturee_at": row[2].isoformat() if row[2] is not None else None,
+        }
+
+    def cloturer_periode(
+        self,
+        *,
+        organization_id: UUID,
+        periode: str,
+        acteur_id: UUID,
+    ) -> dict[str, Any]:
+        self._verifier_dossier_modifiable(organization_id)
+        per = periode.strip()
+
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT statut
+                FROM periodes_comptables
+                WHERE organization_id = %s AND periode = %s
+                """,
+                (str(organization_id), per),
+            )
+            etat = cur.fetchone()
+            if etat is not None and etat[0] == "CLOTUREE":
+                raise EcritureBloqueeError(f"Période {per!r} déjà clôturée.")
+
+            cur.execute(
+                """
+                SELECT COUNT(*)
+                FROM ecritures_comptables
+                WHERE organization_id = %s AND periode = %s AND statut = 'BROUILLARD'
+                """,
+                (str(organization_id), per),
+            )
+            nb_brouillons = int(cur.fetchone()[0])
+            if nb_brouillons > 0:
+                raise EcritureBloqueeError(
+                    f"Clôture refusée : {nb_brouillons} écriture(s) en BROUILLARD sur {per!r}."
+                )
+
+            cur.execute(
+                """
+                INSERT INTO periodes_comptables (
+                    organization_id, periode, statut, cloturee_par, cloturee_at
+                )
+                VALUES (%s, %s, 'CLOTUREE', %s, NOW())
+                ON CONFLICT (organization_id, periode)
+                DO UPDATE SET
+                    statut = 'CLOTUREE',
+                    cloturee_par = EXCLUDED.cloturee_par,
+                    cloturee_at = NOW()
+                RETURNING statut, cloturee_par, cloturee_at
+                """,
+                (str(organization_id), per, str(acteur_id)),
+            )
+            row = cur.fetchone()
+
+        _enregistrer_audit(
+            self.postgres_audit,
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            action="COMPTA_PERIODE_CLOTUREE",
+            details={"periode": per},
+        )
+
+        return {
+            "organization_id": str(organization_id),
+            "periode": per,
+            "statut": row[0],
+            "cloturee_par": str(row[1]) if row[1] is not None else None,
+            "cloturee_at": row[2].isoformat() if row[2] is not None else None,
+        }
+
     def creer_ecriture(
         self,
         *,
@@ -196,6 +312,7 @@ class MoteurEcrituresComptables:
         if journal not in JOURNAUX_AUTORISES:
             raise ValueError(f"Journal invalide : {journal_code!r}.")
         self._verifier_dossier_modifiable(organization_id)
+        self._verifier_periode_ouverte(organization_id, periode)
         total_debit, total_credit = verifier_equilibre_lignes(lignes)
 
         ecriture_id = uuid4()
@@ -278,6 +395,19 @@ class MoteurEcrituresComptables:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
+                SELECT periode, statut
+                FROM ecritures_comptables
+                WHERE id = %s AND organization_id = %s
+                """,
+                (str(ecriture_id), str(organization_id)),
+            )
+            meta = cur.fetchone()
+            if meta is None:
+                raise LookupError("Écriture comptable introuvable.")
+            self._verifier_periode_ouverte(organization_id, str(meta[0]))
+
+            cur.execute(
+                """
                 UPDATE ecritures_comptables
                 SET statut = 'VALIDEE', validated_by = %s, validated_at = NOW()
                 WHERE id = %s AND organization_id = %s AND statut = 'BROUILLARD'
@@ -288,15 +418,8 @@ class MoteurEcrituresComptables:
             )
             row = cur.fetchone()
             if row is None:
-                cur.execute(
-                    "SELECT statut FROM ecritures_comptables WHERE id = %s AND organization_id = %s",
-                    (str(ecriture_id), str(organization_id)),
-                )
-                existing = cur.fetchone()
-                if existing is None:
-                    raise LookupError("Écriture comptable introuvable.")
                 raise EcritureBloqueeError(
-                    f"Écriture déjà en statut {existing[0]!r} : validation impossible."
+                    f"Écriture déjà en statut {meta[1]!r} : validation impossible."
                 )
 
             cur.execute(

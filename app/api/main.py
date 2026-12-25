@@ -577,6 +577,53 @@ def post_valider_ecriture(
     return JSONResponse(status_code=200, content=ecriture.to_dict())
 
 
+@app.get("/organisations/{organization_id}/periodes/{periode}")
+def get_statut_periode(
+    organization_id: UUID,
+    periode: str,
+) -> JSONResponse:
+    _valider_periode(periode)
+    try:
+        etat = _moteur_compta.statut_periode(
+            organization_id=organization_id,
+            periode=periode,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return JSONResponse(status_code=200, content=etat)
+
+
+@app.post("/organisations/{organization_id}/periodes/{periode}/cloturer")
+def post_cloturer_periode(
+    organization_id: UUID,
+    periode: str,
+    x_actor_id: str | None = Header(default=None),
+    x_cabinet_id: str | None = Header(default=None),
+    x_organization_id: str | None = Header(default=None),
+) -> JSONResponse:
+    acteur_id = _verifier_acteur_et_org(
+        organization_id=organization_id,
+        x_actor_id=x_actor_id,
+        x_organization_id=x_organization_id,
+        x_cabinet_id=x_cabinet_id,
+        exiger_ecriture=True,
+    )
+    _valider_periode(periode)
+
+    try:
+        etat = _moteur_compta.cloturer_periode(
+            organization_id=organization_id,
+            periode=periode,
+            acteur_id=acteur_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EcritureBloqueeError as exc:
+        raise HTTPException(status_code=423, detail=str(exc)) from exc
+
+    return JSONResponse(status_code=200, content=etat)
+
+
 @app.get("/organisations/{organization_id}/fec")
 def get_export_fec(
     organization_id: UUID,
