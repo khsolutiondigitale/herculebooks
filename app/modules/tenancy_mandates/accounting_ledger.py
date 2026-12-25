@@ -635,6 +635,81 @@ def calculer_balance_generale(
     }
 
 
+def calculer_synthese_etats_financiers(
+    *,
+    conn: Any,
+    organization_id: UUID,
+    periode: str | None = None,
+    inclure_brouillard: bool = False,
+) -> dict[str, Any]:
+    """Synthèse PCG : compte de résultat (classes 6/7) et bilan (classes 1-5)."""
+    balance = calculer_balance_generale(
+        conn=conn,
+        organization_id=organization_id,
+        periode=periode,
+        inclure_brouillard=inclure_brouillard,
+    )
+
+    charges_total = Decimal("0.00")
+    produits_total = Decimal("0.00")
+    actif_total = Decimal("0.00")
+    passif_total = Decimal("0.00")
+
+    detail_classes: dict[str, dict[str, Decimal]] = {
+        str(c): {"debit": Decimal("0.00"), "credit": Decimal("0.00")}
+        for c in range(1, 8)
+    }
+
+    for cpt in balance["comptes"]:
+        num = str(cpt["compte_pcg"]).strip()
+        classe = num[:1] if num else "0"
+        deb = Decimal(str(cpt["total_debit"])).quantize(QUANT_CENT)
+        cred = Decimal(str(cpt["total_credit"])).quantize(QUANT_CENT)
+
+        if classe in detail_classes:
+            detail_classes[classe]["debit"] += deb
+            detail_classes[classe]["credit"] += cred
+
+        if classe == "6":
+            charges_total += deb - cred
+        elif classe == "7":
+            produits_total += cred - deb
+        elif classe in {"2", "3", "4", "5"}:
+            actif_total += deb - cred
+        elif classe == "1":
+            passif_total += cred - deb
+
+    resultat_net = (produits_total - charges_total).quantize(QUANT_CENT)
+    passif_avec_resultat = (passif_total + resultat_net).quantize(QUANT_CENT)
+
+    return {
+        "organization_id": str(organization_id),
+        "periode": periode,
+        "inclure_brouillard": inclure_brouillard,
+        "compte_de_resultat": {
+            "charges": f"{charges_total.quantize(QUANT_CENT):.2f}",
+            "produits": f"{produits_total.quantize(QUANT_CENT):.2f}",
+            "resultat_net": f"{resultat_net:.2f}",
+            "type_resultat": (
+                "BENEFICE" if resultat_net > 0 else ("PERTE" if resultat_net < 0 else "NUL")
+            ),
+        },
+        "bilan": {
+            "actif": f"{actif_total.quantize(QUANT_CENT):.2f}",
+            "passif_hors_resultat": f"{passif_total.quantize(QUANT_CENT):.2f}",
+            "passif_avec_resultat": f"{passif_avec_resultat:.2f}",
+            "ecart_bilan": f"{(actif_total - passif_avec_resultat).quantize(QUANT_CENT):.2f}",
+        },
+        "classes_pcg": {
+            classe: {
+                "debit": f"{vals['debit']:.2f}",
+                "credit": f"{vals['credit']:.2f}",
+            }
+            for classe, vals in detail_classes.items()
+        },
+    }
+
+
 def calculer_grand_livre(
     *,
     conn: Any,
