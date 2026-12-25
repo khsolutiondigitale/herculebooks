@@ -25,9 +25,12 @@ from app.core.security.webhook_signature import (
 from app.integrations.entreprise.recherche_gouv import ClientRechercheEntreprises
 from app.modules.tenancy_mandates.accounting_ledger import (
     EcritureBloqueeError,
+    JOURNAUX_AUTORISES,
     LigneEcritureInput,
     MoteurEcrituresComptables,
+    STATUTS_AUTORISES,
     generer_fec_lignes,
+    lister_ecritures,
 )
 from app.modules.tenancy_mandates.audit_adapter import MandateAuditRecorder
 from app.modules.tenancy_mandates.billing_engine import (
@@ -252,6 +255,16 @@ def _verifier_acteur_et_org(
     return acteur_id
 
 
+def _valider_periode(periode: str | None) -> None:
+    if periode is not None and (
+        len(periode) != 7
+        or periode[4] != "-"
+        or not periode[:4].isdigit()
+        or not periode[5:].isdigit()
+    ):
+        raise HTTPException(status_code=422, detail="Format de période attendu : YYYY-MM.")
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {
@@ -458,6 +471,35 @@ def get_facture(organization_id: UUID, periode: str) -> JSONResponse:
     return JSONResponse(status_code=200, content=facture.to_dict())
 
 
+@app.get("/organisations/{organization_id}/ecritures")
+def get_lister_ecritures(
+    organization_id: UUID,
+    periode: str | None = None,
+    journal_code: str | None = None,
+    statut: str | None = None,
+) -> JSONResponse:
+    org = _service.repository.get_organisation(organization_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organisation introuvable.")
+
+    _valider_periode(periode)
+
+    if journal_code is not None and journal_code.strip().upper() not in JOURNAUX_AUTORISES:
+        raise HTTPException(status_code=400, detail="Journal invalide.")
+
+    if statut is not None and statut.strip().upper() not in STATUTS_AUTORISES:
+        raise HTTPException(status_code=400, detail="Statut invalide.")
+
+    items = lister_ecritures(
+        conn=_conn,
+        organization_id=organization_id,
+        periode=periode,
+        journal_code=journal_code,
+        statut=statut,
+    )
+    return JSONResponse(status_code=200, content={"items": items, "count": len(items)})
+
+
 @app.post("/organisations/{organization_id}/ecritures")
 def post_creer_ecriture(
     organization_id: UUID,
@@ -544,13 +586,7 @@ def get_export_fec(
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
 
-    if periode is not None and (
-        len(periode) != 7
-        or periode[4] != "-"
-        or not periode[:4].isdigit()
-        or not periode[5:].isdigit()
-    ):
-        raise HTTPException(status_code=422, detail="Format de période attendu : YYYY-MM.")
+    _valider_periode(periode)
 
     content, total_debit, total_credit = generer_fec_lignes(
         conn=_conn,

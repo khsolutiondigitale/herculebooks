@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 JOURNAUX_AUTORISES = {"AC", "VE", "BQ", "OD"}
+STATUTS_AUTORISES = {"BROUILLARD", "VALIDEE"}
 QUANT_CENT = Decimal("0.01")
 
 FEC_COLONNES = (
@@ -338,6 +339,99 @@ class MoteurEcrituresComptables:
             total_credit=Decimal(str(row[7])),
             lignes=lignes,
         )
+
+
+def lister_ecritures(
+    *,
+    conn: Any,
+    organization_id: UUID,
+    periode: str | None = None,
+    journal_code: str | None = None,
+    statut: str | None = None,
+) -> list[dict[str, Any]]:
+    """Retourne les écritures d'une organisation avec leurs lignes, filtrées."""
+    clauses = ["e.organization_id = %s"]
+    params: list[Any] = [str(organization_id)]
+
+    if periode:
+        clauses.append("e.periode = %s")
+        params.append(periode.strip())
+    if journal_code:
+        clauses.append("e.journal_code = %s")
+        params.append(journal_code.strip().upper())
+    if statut:
+        clauses.append("e.statut = %s")
+        params.append(statut.strip().upper())
+
+    where_sql = " AND ".join(clauses)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                e.id, e.organization_id, e.journal_code, e.periode, e.date_ecriture,
+                e.libelle, e.piece_ref, e.statut, e.total_debit, e.total_credit
+            FROM ecritures_comptables e
+            WHERE {where_sql}
+            ORDER BY e.date_ecriture DESC, e.created_at DESC
+            """,
+            tuple(params),
+        )
+        ecriture_rows = cur.fetchall()
+        if not ecriture_rows:
+            return []
+
+        ids = [str(r[0]) for r in ecriture_rows]
+        placeholders = ", ".join(["%s"] * len(ids))
+        cur.execute(
+            f"""
+            SELECT ecriture_id, compte_pcg, libelle_ligne, debit, credit
+            FROM lignes_ecriture_comptable
+            WHERE organization_id = %s AND ecriture_id IN ({placeholders})
+            ORDER BY id ASC
+            """,
+            tuple([str(organization_id), *ids]),
+        )
+        lignes_par_ecriture: dict[str, list[dict[str, Any]]] = {eid: [] for eid in ids}
+        for eid, compte_pcg, libelle_ligne, debit_raw, credit_raw in cur.fetchall():
+            lignes_par_ecriture.setdefault(str(eid), []).append(
+                {
+                    "compte_pcg": compte_pcg,
+                    "debit": f"{Decimal(str(debit_raw)).quantize(QUANT_CENT):.2f}",
+                    "credit": f"{Decimal(str(credit_raw)).quantize(QUANT_CENT):.2f}",
+                    "libelle_ligne": libelle_ligne,
+                }
+            )
+
+    result: list[dict[str, Any]] = []
+    for (
+        eid,
+        org_id,
+        j_code,
+        per,
+        dt,
+        lib,
+        piece_ref,
+        st,
+        tot_d,
+        tot_c,
+    ) in ecriture_rows:
+        eid_str = str(eid)
+        result.append(
+            {
+                "id": eid_str,
+                "organization_id": str(org_id),
+                "journal_code": j_code,
+                "periode": per,
+                "date_ecriture": dt.isoformat(),
+                "libelle": lib,
+                "piece_ref": piece_ref,
+                "statut": st,
+                "total_debit": f"{Decimal(str(tot_d)).quantize(QUANT_CENT):.2f}",
+                "total_credit": f"{Decimal(str(tot_c)).quantize(QUANT_CENT):.2f}",
+                "lignes": lignes_par_ecriture.get(eid_str, []),
+            }
+        )
+    return result
 
 
 def generer_fec_lignes(
