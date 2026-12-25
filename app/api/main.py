@@ -8,7 +8,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -17,6 +17,10 @@ from app.api.tenancy_routes import (
     lire_dossier_organisation,
 )
 from app.core.audit.postgres_journal import PostgresAuditJournal
+from app.core.security.webhook_signature import (
+    WebhookSignatureError,
+    verifier_signature_webhook,
+)
 from app.modules.tenancy_mandates.audit_adapter import MandateAuditRecorder
 from app.modules.tenancy_mandates.billing_engine import (
     FacturationBloqueeError,
@@ -126,6 +130,9 @@ _charger_dotenv()
 _database_url = os.environ.get("DATABASE_URL")
 if not _database_url:
     raise RuntimeError("DATABASE_URL manquant dans .env ou l'environnement.")
+
+_webhook_signing_secret = os.environ.get("WEBHOOK_SIGNING_SECRET", "").strip()
+_webhook_tolerance_secondes = int(os.environ.get("WEBHOOK_MAX_AGE_SECONDS", "300"))
 
 _conn = psycopg.connect(_database_url, autocommit=True)
 _repository = PostgresMandateRepository(conn=_conn)
@@ -377,9 +384,11 @@ def get_facture(organization_id: UUID, periode: str) -> JSONResponse:
 
 
 @app.post("/webhooks/paiement")
-def post_webhook_paiement(
+async def post_webhook_paiement(
+    request: Request,
     payload: WebhookPaiementRequest,
     x_actor_id: str | None = Header(default=None),
+    x_webhook_signature: str | None = Header(default=None),
 ) -> JSONResponse:
     if not x_actor_id:
         raise HTTPException(status_code=401, detail="X-Actor-Id requis.")
@@ -387,6 +396,18 @@ def post_webhook_paiement(
         acteur_id = UUID(x_actor_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
+
+    if _webhook_signing_secret:
+        raw_body = await request.body()
+        try:
+            verifier_signature_webhook(
+                secret=_webhook_signing_secret,
+                raw_body=raw_body,
+                header_signature=x_webhook_signature,
+                tolerance_secondes=_webhook_tolerance_secondes,
+            )
+        except WebhookSignatureError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     try:
         resultat = _gestionnaire_webhooks.traiter_evenement(
