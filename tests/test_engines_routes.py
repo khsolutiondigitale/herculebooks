@@ -32,6 +32,67 @@ def _profil_payload() -> dict[str, object]:
     }
 
 
+def _baremes_payload() -> list[dict[str, object]]:
+    d0 = '2026-01-01'
+    return [
+        {
+            'id': str(uuid4()),
+            'code_regle': 'SOCIAL_COTISATIONS',
+            'domaine': 'SOCIAL',
+            'version': '2026.1',
+            'date_effet': d0,
+            'date_fin': None,
+            'regle_json': {
+                'taux_salarial': '0.22',
+                'taux_patronal': '0.42',
+                'taux_pas_defaut': '0.05',
+                'taux_tns': '0.45',
+            },
+        },
+        {
+            'id': str(uuid4()),
+            'code_regle': 'IS_BAREME',
+            'domaine': 'IS',
+            'version': '2026.1',
+            'date_effet': d0,
+            'date_fin': None,
+            'regle_json': {
+                'seuil_taux_reduit': '42500',
+                'taux_reduit': '0.15',
+                'taux_normal': '0.25',
+                'plafond_ca_pme': '10000000',
+                'taux_prelevement_distributions': '0.30',
+            },
+        },
+        {
+            'id': str(uuid4()),
+            'code_regle': 'IR_BAREME',
+            'domaine': 'IR',
+            'version': '2026.1',
+            'date_effet': d0,
+            'date_fin': None,
+            'regle_json': {
+                'abattement_micro_bic': '0.50',
+                'taux_ir_forfaitaire': '0.12',
+                'taux_effectif_estime': '0.20',
+            },
+        },
+        {
+            'id': str(uuid4()),
+            'code_regle': 'AIDES_ALTERNANCE',
+            'domaine': 'ALTERNANCE',
+            'version': '2026.1',
+            'date_effet': d0,
+            'date_fin': None,
+            'regle_json': {
+                'aide_alternant_mensuelle': '500',
+                'taux_exo_patronal_alternance': '0.50',
+                'aide_embauche_periode': '0',
+            },
+        },
+    ]
+
+
 def test_tva_ca3_calcul_et_liquidation_garde_acteur() -> None:
     client = _client()
     org_id = api_main._org_demo.id
@@ -65,7 +126,7 @@ def test_fiscal_social_bilan_et_ecritures() -> None:
         "periode": "2026-11",
         "date_reference": "2026-11-30",
         "profil": _profil_payload(),
-        "baremes": [],
+        "baremes": _baremes_payload(),
         "resultat_comptable_annuel_estime": "1000.00",
         "charges_non_deductibles_annuelles": "0.00",
         "subventions_a_deduire_annuelles": "0.00",
@@ -115,7 +176,12 @@ def test_crm_comptabiliser_et_banque_rapprocher() -> None:
         },
     )
     assert r_bank.status_code == 200
-    assert r_bank.json()["statut_rapprochement"] in {"NON_RAPPROCHE", "A_VALIDER", "RAPPROCHE"}
+    assert r_bank.json()["statut_rapprochement"] in {
+        "NON_RAPPROCHE",
+        "ECART_A_VERIFIER",
+        "A_VALIDER",
+        "RAPPROCHE",
+    }
 
 
 def test_organisation_inconnue_404() -> None:
