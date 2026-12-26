@@ -272,9 +272,9 @@ class MoteurFiscalSocial:
 
         ecriture_paie_id: UUID | None = None
         if bilan.masse_salariale_periode > 0:
-            total_urssaf = (bilan.cotisations_salariales + bilan.cotisations_patronales_nettes).quantize(
-                QUANT_CENT
-            )
+            total_urssaf = (
+                bilan.cotisations_salariales + bilan.cotisations_patronales_nettes
+            ).quantize(QUANT_CENT)
             lignes_paie = [
                 LigneEcritureInput(
                     compte_pcg="641000",
@@ -313,31 +313,20 @@ class MoteurFiscalSocial:
             if bilan.aides_et_exonerations_sociales > 0:
                 lignes_paie.append(
                     LigneEcritureInput(
-                        compte_pcg="649000",
-                        debit=Decimal("0.00"),
-                        credit=bilan.aides_et_exonerations_sociales,
-                        libelle_ligne=f"Aides / exonérations sociales {periode}",
+                        compte_pcg="441000",
+                        debit=bilan.aides_et_exonerations_sociales,
+                        credit=Decimal("0.00"),
+                        libelle_ligne=f"État / organismes aides à recevoir {periode}",
                     )
                 )
-            somme_d = sum((l.debit for l in lignes_paie), Decimal("0.00"))
-            somme_c = sum((l.credit for l in lignes_paie), Decimal("0.00"))
-            if somme_d != somme_c:
-                ecart = (somme_d - somme_c).quantize(QUANT_CENT)
-                if abs(ecart) <= Decimal("0.02"):
-                    if ecart > 0:
-                        lignes_paie[-1] = LigneEcritureInput(
-                            compte_pcg=lignes_paie[-1].compte_pcg,
-                            debit=lignes_paie[-1].debit,
-                            credit=(lignes_paie[-1].credit + ecart).quantize(QUANT_CENT),
-                            libelle_ligne=lignes_paie[-1].libelle_ligne,
-                        )
-                    else:
-                        lignes_paie[0] = LigneEcritureInput(
-                            compte_pcg=lignes_paie[0].compte_pcg,
-                            debit=(lignes_paie[0].debit - ecart).quantize(QUANT_CENT),
-                            credit=lignes_paie[0].credit,
-                            libelle_ligne=lignes_paie[0].libelle_ligne,
-                        )
+                lignes_paie.append(
+                    LigneEcritureInput(
+                        compte_pcg="740000",
+                        debit=Decimal("0.00"),
+                        credit=bilan.aides_et_exonerations_sociales,
+                        libelle_ligne=f"Subventions / aides à l'exploitation {periode}",
+                    )
+                )
             ec_paie = self.moteur_compta.creer_ecriture(
                 organization_id=profil.organization_id,
                 acteur_id=acteur_id,
@@ -351,12 +340,16 @@ class MoteurFiscalSocial:
             ecriture_paie_id = ec_paie.id
 
         ecriture_impot_id: UUID | None = None
-        total_impot_et_revenus = (bilan.impot_periode + bilan.cotisations_revenus_dirigeant).quantize(
-            QUANT_CENT
-        )
+        total_impot_et_revenus = (
+            bilan.impot_periode + bilan.cotisations_revenus_dirigeant
+        ).quantize(QUANT_CENT)
         if total_impot_et_revenus > 0:
-            compte_charge_imp = "695000" if profil.regime_imposition == RegimeImposition.IS else "691000"
-            compte_dette_imp = "444000" if profil.regime_imposition == RegimeImposition.IS else "442800"
+            compte_charge_imp = (
+                "695000" if profil.regime_imposition == RegimeImposition.IS else "691000"
+            )
+            compte_dette_imp = (
+                "444000" if profil.regime_imposition == RegimeImposition.IS else "442800"
+            )
             ec_imp = self.moteur_compta.creer_ecriture(
                 organization_id=profil.organization_id,
                 acteur_id=acteur_id,
@@ -423,7 +416,9 @@ class MoteurFiscalSocial:
                 json.dumps(profil.to_snapshot()),
                 json.dumps(bilan.baremes_versions),
                 json.dumps(resultat.to_dict()),
-                str(ecriture_paie_id or ecriture_impot_id) if (ecriture_paie_id or ecriture_impot_id) else None,
+                str(ecriture_paie_id or ecriture_impot_id)
+                if (ecriture_paie_id or ecriture_impot_id)
+                else None,
             ),
         )
         return resultat
