@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.api.tenancy_routes import (
@@ -167,6 +167,7 @@ if not _database_url:
 _webhook_signing_secret = os.environ.get("WEBHOOK_SIGNING_SECRET", "").strip()
 _webhook_tolerance_secondes = int(os.environ.get("WEBHOOK_MAX_AGE_SECONDS", "300"))
 _client_entreprises = ClientRechercheEntreprises(timeout_secondes=3.0)
+_static_index = Path(__file__).resolve().parents[1] / "static" / "index.html"
 
 _conn = psycopg.connect(_database_url, autocommit=True)
 _repository = PostgresMandateRepository(conn=_conn)
@@ -276,6 +277,13 @@ def _valider_format_export(fmt: str) -> str:
     if val not in {"json", "csv"}:
         raise HTTPException(status_code=422, detail="Format attendu : json ou csv.")
     return val
+
+
+@app.get("/")
+def ui_accueil() -> FileResponse:
+    if not _static_index.exists():
+        raise HTTPException(status_code=404, detail="Interface web introuvable.")
+    return FileResponse(_static_index)
 
 
 @app.get("/health")

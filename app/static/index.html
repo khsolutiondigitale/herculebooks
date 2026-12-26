@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KH Solutions — CRM Compta IA</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge-ok { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+    .badge-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .badge-err { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+    .container {
+      max-width: 1280px;
+      margin: 20px auto;
+      padding: 0 20px 40px;
+      display: grid;
+      gap: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    .card h2 {
+      margin: 0 0 14px;
+      font-size: 16px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    @media (max-width: 900px) {
+      .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input, select {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    input:focus, select:focus {
+      outline: none;
+      border-color: var(--primary);
+    }
+    button {
+      background: var(--primary);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: var(--primary-hover); }
+    button.secondary { background: #334155; }
+    button.secondary:hover { background: #475569; }
+    button.success { background: #059669; }
+    button.success:hover { background: #047857; }
+    button.danger { background: #dc2626; padding: 6px 10px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin-top: 10px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; background: var(--panel-2); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: flex-end;
+      margin-top: 12px;
+    }
+    .alert {
+      padding: 10px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      margin-top: 10px;
+      display: none;
+    }
+    .alert.show { display: block; }
+    .alert-ok { background: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; color: #a7f3d0; }
+    .alert-err { background: rgba(239, 68, 68, 0.15); border: 1px solid #ef4444; color: #fecaca; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tab-btn { background: var(--panel-2); border: 1px solid var(--border); }
+    .tab-btn.active { background: var(--primary); border-color: var(--primary); }
+    .sub-lignes {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>KH Solutions — CRM Compta IA</h1>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <span id="status-badge" class="badge badge-warn">Connexion API...</span>
+      <button class="secondary" type="button" onclick="initContexte()">Recharger démo</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <!-- Contexte Tenant -->
+    <div class="card">
+      <h2>Contexte Organisation & Acteur</h2>
+      <div class="grid-3">
+        <div>
+          <label for="org-id">Organization ID (UUID)</label>
+          <input id="org-id" placeholder="UUID organisation" />
+        </div>
+        <div>
+          <label for="actor-id">X-Actor-Id (UUID)</label>
+          <input id="actor-id" placeholder="UUID acteur" />
+        </div>
+        <div>
+          <label for="cabinet-id">X-Cabinet-Id (optionnel)</label>
+          <input id="cabinet-id" placeholder="Laisser vide en mode client direct" />
+        </div>
+      </div>
+    </div>
+
+    <!-- Saisie d'écriture -->
+    <div class="card">
+      <h2>Nouvelle écriture comptable (Brouillard)</h2>
+      <div class="grid-4">
+        <div>
+          <label for="journal-code">Journal</label>
+          <select id="journal-code">
+            <option value="VE">VE — Ventes</option>
+            <option value="AC">AC — Achats</option>
+            <option value="BQ">BQ — Banque</option>
+            <option value="OD">OD — Opérations diverses</option>
+          </select>
+        </div>
+        <div>
+          <label for="date-ecriture">Date d'écriture</label>
+          <input id="date-ecriture" type="date" />
+        </div>
+        <div>
+          <label for="periode-ecriture">Période (YYYY-MM)</label>
+          <input id="periode-ecriture" placeholder="2026-12" />
+        </div>
+        <div>
+          <label for="piece-ref">Référence pièce</label>
+          <input id="piece-ref" placeholder="FAC-2026-001" />
+        </div>
+      </div>
+      <div style="margin-top:12px;">
+        <label for="libelle-ecriture">Libellé général de l'écriture</label>
+        <input id="libelle-ecriture" placeholder="Ex. Facture remplacement pare-brise client" />
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width:150px;">Compte PCG</th>
+            <th>Libellé de ligne (optionnel)</th>
+            <th style="width:140px;" class="num">Débit (€)</th>
+            <th style="width:140px;" class="num">Crédit (€)</th>
+            <th style="width:70px;"></th>
+          </tr>
+        </thead>
+        <tbody id="lignes-body"></tbody>
+        <tfoot>
+          <tr>
+            <th colspan="2">Totaux & équilibre</th>
+            <th id="total-debit" class="num">0.00</th>
+            <th id="total-credit" class="num">0.00</th>
+            <th id="equilibre-badge"></th>
+          </tr>
+        </tfoot>
+      </table>
+
+      <div class="toolbar">
+        <button type="button" class="secondary" onclick="ajouterLigne()">+ Ajouter une ligne</button>
+        <button type="button" onclick="creerEcriture()">Enregistrer l'écriture</button>
+      </div>
+      <div id="create-feedback" class="alert"></div>
+    </div>
+
+    <!-- Consultation -->
+    <div class="card">
+      <div class="tabs">
+        <button id="tab-ecritures" type="button" class="tab-btn active" onclick="basculerOnglet('ecritures')">Journal des écritures</button>
+        <button id="tab-gl" type="button" class="tab-btn" onclick="basculerOnglet('gl')">Grand Livre & Export CSV</button>
+        <button id="tab-balance" type="button" class="tab-btn" onclick="basculerOnglet('balance')">Balance Générale</button>
+      </div>
+
+      <!-- Filtres communs -->
+      <div class="grid-4">
+        <div>
+          <label for="filtre-periode">Période (YYYY-MM)</label>
+          <input id="filtre-periode" placeholder="Toutes périodes" />
+        </div>
+        <div>
+          <label for="filtre-journal">Journal</label>
+          <select id="filtre-journal">
+            <option value="">Tous journaux</option>
+            <option value="VE">VE — Ventes</option>
+            <option value="AC">AC — Achats</option>
+            <option value="BQ">BQ — Banque</option>
+            <option value="OD">OD — Opérations diverses</option>
+          </select>
+        </div>
+        <div id="wrap-filtre-statut">
+          <label for="filtre-statut">Statut</label>
+          <select id="filtre-statut">
+            <option value="">Tous statuts</option>
+            <option value="BROUILLARD">BROUILLARD</option>
+            <option value="VALIDEE">VALIDEE</option>
+          </select>
+        </div>
+        <div id="wrap-filtre-compte" style="display:none;">
+          <label for="filtre-compte">Compte PCG</label>
+          <input id="filtre-compte" placeholder="Ex. 411000" />
+        </div>
+        <div style="display:flex;align-items:flex-end;gap:8px;">
+          <button type="button" onclick="rafraichirVueActive()">Actualiser</button>
+          <button id="btn-export-csv" type="button" class="secondary" style="display:none;" onclick="telechargerGrandLivreCsv()">Exporter CSV</button>
+        </div>
+      </div>
+
+      <div id="list-feedback" class="alert"></div>
+
+      <!-- Vue Écritures -->
+      <div id="vue-ecritures">
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Journal</th>
+              <th>Pièce</th>
+              <th>Libellé & détails PCG</th>
+              <th class="num">Total</th>
+              <th>Statut</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="ecritures-body"></tbody>
+        </table>
+      </div>
+
+      <!-- Vue Grand Livre -->
+      <div id="vue-gl" style="display:none;">
+        <div id="gl-contenu"></div>
+      </div>
+
+      <!-- Vue Balance -->
+      <div id="vue-balance" style="display:none;">
+        <table>
+          <thead>
+            <tr>
+              <th>Compte PCG</th>
+              <th class="num">Total Débit</th>
+              <th class="num">Total Crédit</th>
+              <th class="num">Solde Débiteur</th>
+              <th class="num">Solde Créditeur</th>
+            </tr>
+          </thead>
+          <tbody id="balance-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let ongletActif = "ecritures";
+
+    function showAlert(id, msg, ok = true) {
+      const el = document.getElementById(id);
+      el.textContent = msg;
+      el.className = "alert show " + (ok ? "alert-ok" : "alert-err");
+    }
+
+    function clearAlert(id) {
+      const el = document.getElementById(id);
+      el.className = "alert";
+      el.textContent = "";
+    }
+
+    function getHeaders() {
+      const h = { "Content-Type": "application/json" };
+      const actor = document.getElementById("actor-id").value.trim();
+      const org = document.getElementById("org-id").value.trim();
+      const cab = document.getElementById("cabinet-id").value.trim();
+      if (actor) h["X-Actor-Id"] = actor;
+      if (org) h["X-Organization-Id"] = org;
+      if (cab) h["X-Cabinet-Id"] = cab;
+      return h;
+    }
+
+    async function initContexte() {
+      const badge = document.getElementById("status-badge");
+      try {
+        const res = await fetch("/health");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        document.getElementById("org-id").value = data.demo_org_id || "";
+        document.getElementById("actor-id").value = data.demo_actor_id || "";
+        badge.textContent = "API Connectée (" + data.storage + ")";
+        badge.className = "badge badge-ok";
+        await rafraichirVueActive();
+      } catch (e) {
+        badge.textContent = "API Hors ligne";
+        badge.className = "badge badge-err";
+      }
+    }
+
+    function ajouterLigne(compte = "", libelle = "", debit = "0.00", credit = "0.00") {
+      const tbody = document.getElementById("lignes-body");
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td><input class="l-compte" value="${compte}" placeholder="411000" /></td>
+        <td><input class="l-libelle" value="${libelle}" placeholder="Détail ligne" /></td>
+        <td><input class="l-debit num" type="number" step="0.01" min="0" value="${debit}" oninput="recalculerTotaux()" /></td>
+        <td><input class="l-credit num" type="number" step="0.01" min="0" value="${credit}" oninput="recalculerTotaux()" /></td>
+        <td><button type="button" class="danger" onclick="supprimerLigne(this)">X</button></td>
+      `;
+      tbody.appendChild(tr);
+      recalculerTotaux();
+    }
+
+    function supprimerLigne(btn) {
+      const tbody = document.getElementById("lignes-body");
+      if (tbody.children.length <= 2) return;
+      btn.closest("tr").remove();
+      recalculerTotaux();
+    }
+
+    function recalculerTotaux() {
+      let deb = 0;
+      let cred = 0;
+      document.querySelectorAll("#lignes-body tr").forEach((tr) => {
+        deb += parseFloat(tr.querySelector(".l-debit").value || "0") || 0;
+        cred += parseFloat(tr.querySelector(".l-credit").value || "0") || 0;
+      });
+      document.getElementById("total-debit").textContent = deb.toFixed(2);
+      document.getElementById("total-credit").textContent = cred.toFixed(2);
+      const eq = document.getElementById("equilibre-badge");
+      if (deb > 0 && Math.abs(deb - cred) < 0.005) {
+        eq.innerHTML = '<span class="badge badge-ok">OK</span>';
+      } else {
+        eq.innerHTML = '<span class="badge badge-err">Déséquilibré</span>';
+      }
+    }
+
+    async function creerEcriture() {
+      clearAlert("create-feedback");
+      const orgId = document.getElementById("org-id").value.trim();
+      if (!orgId) {
+        showAlert("create-feedback", "Organization ID manquant.", false);
+        return;
+      }
+      const lignes = [];
+      document.querySelectorAll("#lignes-body tr").forEach((tr) => {
+        const compte = tr.querySelector(".l-compte").value.trim();
+        const lib = tr.querySelector(".l-libelle").value.trim();
+        const debit = parseFloat(tr.querySelector(".l-debit").value || "0").toFixed(2);
+        const credit = parseFloat(tr.querySelector(".l-credit").value || "0").toFixed(2);
+        lignes.push({
+          compte_pcg: compte,
+          libelle_ligne: lib || null,
+          debit: debit,
+          credit: credit,
+        });
+      });
+
+      const payload = {
+        journal_code: document.getElementById("journal-code").value,
+        periode: document.getElementById("periode-ecriture").value.trim(),
+        date_ecriture: document.getElementById("date-ecriture").value,
+        libelle: document.getElementById("libelle-ecriture").value.trim(),
+        piece_ref: document.getElementById("piece-ref").value.trim() || null,
+        lignes: lignes,
+      };
+
+      try {
+        const res = await fetch(`/organisations/${orgId}/ecritures`, {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showAlert("create-feedback", "Erreur : " + (data.detail || JSON.stringify(data)), false);
+          return;
+        }
+        showAlert("create-feedback", `Écriture créée (${data.id}) en statut ${data.statut}.`, true);
+        await rafraichirVueActive();
+      } catch (e) {
+        showAlert("create-feedback", "Erreur réseau : " + e.message, false);
+      }
+    }
+
+    async function validerEcriture(ecritureId) {
+      clearAlert("list-feedback");
+      const orgId = document.getElementById("org-id").value.trim();
+      try {
+        const res = await fetch(`/organisations/${orgId}/ecritures/${ecritureId}/valider`, {
+          method: "POST",
+          headers: getHeaders(),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showAlert("list-feedback", "Validation impossible : " + (data.detail || JSON.stringify(data)), false);
+          return;
+        }
+        showAlert("list-feedback", `Écriture ${ecritureId} validée.`, true);
+        await rafraichirVueActive();
+      } catch (e) {
+        showAlert("list-feedback", "Erreur réseau : " + e.message, false);
+      }
+    }
+
+    function basculerOnglet(nom) {
+      ongletActif = nom;
+      document.getElementById("tab-ecritures").classList.toggle("active", nom === "ecritures");
+      document.getElementById("tab-gl").classList.toggle("active", nom === "gl");
+      document.getElementById("tab-balance").classList.toggle("active", nom === "balance");
+
+      document.getElementById("vue-ecritures").style.display = nom === "ecritures" ? "block" : "none";
+      document.getElementById("vue-gl").style.display = nom === "gl" ? "block" : "none";
+      document.getElementById("vue-balance").style.display = nom === "balance" ? "block" : "none";
+
+      document.getElementById("wrap-filtre-statut").style.display = nom === "ecritures" ? "block" : "none";
+      document.getElementById("wrap-filtre-compte").style.display = nom === "gl" ? "block" : "none";
+      document.getElementById("btn-export-csv").style.display = nom === "gl" ? "inline-block" : "none";
+      document.getElementById("filtre-journal").disabled = nom === "balance";
+
+      rafraichirVueActive();
+    }
+
+    async function rafraichirVueActive() {
+      const orgId = document.getElementById("org-id").value.trim();
+      if (!orgId) return;
+      if (ongletActif === "ecritures") await chargerEcritures(orgId);
+      if (ongletActif === "gl") await chargerGrandLivre(orgId);
+      if (ongletActif === "balance") await chargerBalance(orgId);
+    }
+
+    async function chargerEcritures(orgId) {
+      const params = new URLSearchParams();
+      const per = document.getElementById("filtre-periode").value.trim();
+      const j = document.getElementById("filtre-journal").value;
+      const st = document.getElementById("filtre-statut").value;
+      if (per) params.set("periode", per);
+      if (j) params.set("journal_code", j);
+      if (st) params.set("statut", st);
+
+      const res = await fetch(`/organisations/${orgId}/ecritures?${params.toString()}`);
+      const data = await res.json();
+      const tbody = document.getElementById("ecritures-body");
+      tbody.innerHTML = "";
+      if (!res.ok) {
+        showAlert("list-feedback", data.detail || "Erreur chargement écritures", false);
+        return;
+      }
+      if (!data.items.length) {
+        tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">Aucune écriture trouvée.</td></tr>';
+        return;
+      }
+      data.items.forEach((item) => {
+        const lignesHtml = item.lignes
+          .map((l) => `${l.compte_pcg} (${l.libelle_ligne || "-"}) : D ${l.debit} € / C ${l.credit} €`)
+          .join("<br/>");
+        const badgeClass = item.statut === "VALIDEE" ? "badge-ok" : "badge-warn";
+        const actionHtml =
+          item.statut === "BROUILLARD"
+            ? `<button type="button" class="success" onclick="validerEcriture('${item.id}')">Valider</button>`
+            : "—";
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${item.date_ecriture}<br/><span style="color:var(--muted);font-size:11px;">${item.periode}</span></td>
+          <td><strong>${item.journal_code}</strong></td>
+          <td>${item.piece_ref || "—"}</td>
+          <td><strong>${item.libelle}</strong><div class="sub-lignes">${lignesHtml}</div></td>
+          <td class="num">${item.total_debit} €</td>
+          <td><span class="badge ${badgeClass}">${item.statut}</span></td>
+          <td>${actionHtml}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function chargerGrandLivre(orgId) {
+      const params = new URLSearchParams({ format: "json" });
+      const per = document.getElementById("filtre-periode").value.trim();
+      const j = document.getElementById("filtre-journal").value;
+      const cpt = document.getElementById("filtre-compte").value.trim();
+      if (per) params.set("periode", per);
+      if (j) params.set("journal_code", j);
+      if (cpt) params.set("compte_pcg", cpt);
+
+      const res = await fetch(`/organisations/${orgId}/grand-livre?${params.toString()}`);
+      const data = await res.json();
+      const box = document.getElementById("gl-contenu");
+      box.innerHTML = "";
+      if (!res.ok) {
+        showAlert("list-feedback", data.detail || "Erreur Grand Livre", false);
+        return;
+      }
+      if (!data.comptes.length) {
+        box.innerHTML = '<p style="color:var(--muted);">Aucun mouvement validé sur ces critères.</p>';
+        return;
+      }
+      data.comptes.forEach((c) => {
+        const rows = c.mouvements
+          .map(
+            (m) => `
+            <tr>
+              <td>${m.date_ecriture}</td>
+              <td>${m.journal_code}</td>
+              <td>${m.piece_ref || "—"}</td>
+              <td>${m.libelle}</td>
+              <td class="num">${m.debit}</td>
+              <td class="num">${m.credit}</td>
+              <td class="num"><strong>${m.solde_cumule}</strong></td>
+            </tr>`
+          )
+          .join("");
+        box.innerHTML += `
+          <div style="margin-top:16px;">
+            <div style="display:flex;justify-content:space-between;background:var(--panel-2);padding:8px 12px;border-radius:6px;">
+              <strong>Compte ${c.compte_pcg}</strong>
+              <span>Débit : ${c.total_debit} € | Crédit : ${c.total_credit} € | Solde final : <strong>${c.solde_final} €</strong></span>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th><th>Journal</th><th>Pièce</th><th>Libellé</th>
+                  <th class="num">Débit</th><th class="num">Crédit</th><th class="num">Solde cumulé</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        `;
+      });
+    }
+
+    function telechargerGrandLivreCsv() {
+      const orgId = document.getElementById("org-id").value.trim();
+      if (!orgId) return;
+      const params = new URLSearchParams({ format: "csv" });
+      const per = document.getElementById("filtre-periode").value.trim();
+      const j = document.getElementById("filtre-journal").value;
+      const cpt = document.getElementById("filtre-compte").value.trim();
+      if (per) params.set("periode", per);
+      if (j) params.set("journal_code", j);
+      if (cpt) params.set("compte_pcg", cpt);
+      window.open(`/organisations/${orgId}/grand-livre?${params.toString()}`, "_blank");
+    }
+
+    async function chargerBalance(orgId) {
+      const params = new URLSearchParams({ format: "json" });
+      const per = document.getElementById("filtre-periode").value.trim();
+      if (per) params.set("periode", per);
+
+      const res = await fetch(`/organisations/${orgId}/balance?${params.toString()}`);
+      const data = await res.json();
+      const tbody = document.getElementById("balance-body");
+      tbody.innerHTML = "";
+      if (!res.ok) {
+        showAlert("list-feedback", data.detail || "Erreur Balance", false);
+        return;
+      }
+      data.comptes.forEach((c) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><strong>${c.compte_pcg}</strong></td>
+          <td class="num">${c.total_debit}</td>
+          <td class="num">${c.total_credit}</td>
+          <td class="num">${c.solde_debiteur}</td>
+          <td class="num">${c.solde_crediteur}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+      const trTot = document.createElement("tr");
+      trTot.innerHTML = `
+        <th>TOTAL</th>
+        <th class="num">${data.total_debit}</th>
+        <th class="num">${data.total_credit}</th>
+        <th class="num">${data.total_solde_debiteur}</th>
+        <th class="num">${data.total_solde_crediteur}</th>
+      `;
+      tbody.appendChild(trTot);
+    }
+
+    // Initialisation au chargement
+    (function boot() {
+      const today = new Date().toISOString().slice(0, 10);
+      document.getElementById("date-ecriture").value = today;
+      document.getElementById("periode-ecriture").value = today.slice(0, 7);
+      ajouterLigne("411000", "Client", "120.00", "0.00");
+      ajouterLigne("706000", "Prestation de services", "0.00", "120.00");
+      initContexte();
+    })();
+  </script>
+</body>
+</html>
