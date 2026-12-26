@@ -13,6 +13,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from app.api.engines_routes import build_engines_router
 from app.api.tenancy_routes import (
     ecrire_dossier_organisation,
     lire_dossier_organisation,
@@ -206,6 +207,19 @@ _audit_acteur = uuid4()
 _org_demo, _cabinet_demo, _mandat_demo = _initialiser_demo(_conn, _service, _audit_acteur)
 
 app = FastAPI(title="KH Solutions CRM Compta IA - API")
+app.include_router(
+    build_engines_router(
+        conn_provider=lambda: _conn,
+        ledger_provider=lambda conn: _moteur_compta
+        if conn is _conn
+        else MoteurEcrituresComptables(
+            conn=conn,
+            service=_service,
+            postgres_audit=_pg_audit,
+        ),
+        org_exists_provider=lambda org_id: _service.repository.get_organisation(org_id) is not None,
+    )
+)
 
 
 def _headers(
