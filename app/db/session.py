@@ -61,10 +61,10 @@ def _connect_postgres(dsn: str) -> Any:
 
 
 def _apply_tenant_rls(conn: Any, tenant_uuid: str) -> None:
-    """Injecte app.current_tenant_id dans la transaction courante (SET LOCAL)."""
+    """Injecte app.current_org_id dans la transaction courante (SET LOCAL)."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT set_config('app.current_tenant_id', %s, true);",
+            "SELECT set_config('app.current_org_id', %s, true);",
             (tenant_uuid,),
         )
 
@@ -80,7 +80,7 @@ def tenant_db_transaction(
     Ouvre une transaction PostgreSQL cloisonnée par organization_id (RLS).
 
     - Valide l'UUID du locataire.
-    - Applique set_config('app.current_tenant_id', tenant_uuid, true) en LOCAL.
+    - Applique set_config('app.current_org_id', tenant_uuid, true) en LOCAL.
     - Commit si tout réussit, rollback sinon.
     """
     tenant_uuid = _normalize_tenant_id(organization_id)
