@@ -49,10 +49,13 @@ def test_isolation_multi_tenant_rls_organisations() -> None:
 
             cur.execute(
                 """
-                INSERT INTO organisations (id, siret, raison_sociale)
-                VALUES (%s, %s, %s), (%s, %s, %s)
+                INSERT INTO organisations (id, siret, raison_sociale, statut_abonnement, statut_dossier)
+                VALUES (%s, %s, %s, %s, %s), (%s, %s, %s, %s, %s)
                 """,
-                (str(org_a), siret_a, "Org A RLS", str(org_b), siret_b, "Org B RLS"),
+                (
+                    str(org_a), siret_a, "Org A RLS", "ACTIF", "ACTIF",
+                    str(org_b), siret_b, "Org B RLS", "ACTIF", "ACTIF",
+                ),
             )
 
             cur.execute("SELECT set_config('app.current_org_id', %s, true)", (str(org_a),))
