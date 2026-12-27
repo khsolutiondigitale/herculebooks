@@ -23,6 +23,7 @@ from app.core.security.webhook_signature import (
     WebhookSignatureError,
     verifier_signature_webhook,
 )
+from app.governance import AuditLogger
 from app.integrations.entreprise.recherche_gouv import ClientRechercheEntreprises
 from app.modules.tenancy_mandates.accounting_ledger import (
     EcritureBloqueeError,
@@ -59,6 +60,7 @@ from app.modules.tenancy_mandates.siret_pricing import RegimeTva
 from app.modules.tenancy_mandates.subscription_webhooks import (
     GestionnaireWebhooksAbonnement,
 )
+from app.security import EnvironmentMode
 
 
 class ProfilTarifairePatchRequest(BaseModel):
@@ -102,6 +104,25 @@ def _charger_dotenv() -> None:
             continue
         cle, valeur = ligne.split("=", 1)
         os.environ.setdefault(cle.strip(), valeur.strip().strip('"').strip("'"))
+
+
+def _resoudre_env_mode() -> EnvironmentMode:
+    raw = (
+        os.getenv("APP_ENV")
+        or os.getenv("ENVIRONMENT")
+        or os.getenv("HERCULE_ENV")
+        or os.getenv("ENV_MODE")
+        or ""
+    ).strip().lower()
+    if not raw:
+        return EnvironmentMode.DEV
+    if raw in ("prod", "production"):
+        return EnvironmentMode.PROD
+    if raw in ("staging", "preprod"):
+        return EnvironmentMode.STAGING
+    if raw in ("test", "pytest"):
+        return EnvironmentMode.TEST
+    return EnvironmentMode.DEV
 
 
 @dataclass
@@ -165,6 +186,8 @@ _database_url = os.environ.get("DATABASE_URL")
 if not _database_url:
     raise RuntimeError("DATABASE_URL manquant dans .env ou l'environnement.")
 
+_env_mode = _resoudre_env_mode()
+_jwt_secret = os.getenv("JWT_SECRET")
 _webhook_signing_secret = os.environ.get("WEBHOOK_SIGNING_SECRET", "").strip()
 _webhook_tolerance_secondes = int(os.environ.get("WEBHOOK_MAX_AGE_SECONDS", "300"))
 _client_entreprises = ClientRechercheEntreprises(timeout_secondes=3.0)
@@ -175,6 +198,7 @@ _repository = PostgresMandateRepository(conn=_conn)
 _audit = _AuditMemoire()
 _journal_audit = PostgresAuditJournal(conn=_conn, table_name="journal_audit")
 _pg_audit = MandateAuditRecorder(journal=_journal_audit)
+_audit_logger = AuditLogger(allow_memory_fallback=True)
 _profil_tarifaire_store = PostgresProfilTarifaireStore(conn=_conn, delai_grace_jours=7)
 
 _service = TenancyMandateService(
@@ -218,6 +242,9 @@ app.include_router(
             postgres_audit=_pg_audit,
         ),
         org_exists_provider=lambda org_id: _service.repository.get_organisation(org_id) is not None,
+        env_mode=_env_mode,
+        jwt_secret=_jwt_secret,
+        audit_logger=_audit_logger,
     )
 )
 

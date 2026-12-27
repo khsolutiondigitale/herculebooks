@@ -183,7 +183,7 @@ def build_engines_router(
         action: str,
         required: bool = True,
     ) -> UUID | None:
-        if env_mode == EnvironmentMode.DEV and not authorization:
+        if env_mode in {EnvironmentMode.DEV, EnvironmentMode.TEST} and not authorization:
             if not x_actor_id:
                 if not required:
                     return None
@@ -257,7 +257,7 @@ def build_engines_router(
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
-        if authorization or (env_mode != EnvironmentMode.DEV and x_actor_id):
+        if authorization or (env_mode not in {EnvironmentMode.DEV, EnvironmentMode.TEST} and x_actor_id):
             _resoudre_acteur(
                 organization_id=organization_id,
                 authorization=authorization,
@@ -321,7 +321,7 @@ def build_engines_router(
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
-        if authorization or (env_mode != EnvironmentMode.DEV and x_actor_id):
+        if authorization or (env_mode not in {EnvironmentMode.DEV, EnvironmentMode.TEST} and x_actor_id):
             _resoudre_acteur(
                 organization_id=organization_id,
                 authorization=authorization,
