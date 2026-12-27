@@ -3,11 +3,12 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 from typing import Any, Callable
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from app.governance import AuditLogger
 from app.modules.tenancy_mandates.accounting_ledger import (
     EcritureBloqueeError,
     MoteurEcrituresComptables,
@@ -29,6 +30,15 @@ from app.modules.tenancy_mandates.fiscal_contract import (
 )
 from app.modules.tenancy_mandates.fiscal_social_engine import MoteurFiscalSocial
 from app.modules.tenancy_mandates.tva_ca3_engine import MoteurTVACA3
+from app.security import (
+    AuthContextError,
+    AuthenticatedActor,
+    EnvironmentMode,
+    PermissionDeniedError,
+    Role,
+    authorize_action,
+    resolve_actor_context,
+)
 
 
 class ProfilFiscalPayload(BaseModel):
@@ -142,29 +152,119 @@ def _to_baremes(items: list[BaremePayload]) -> list[BaremeReglementaire]:
     ]
 
 
+def _actor_id_to_uuid(raw_actor_id: str) -> UUID:
+    try:
+        return UUID(raw_actor_id)
+    except ValueError:
+        return uuid5(NAMESPACE_URL, f"actor:{raw_actor_id}")
+
+
 def build_engines_router(
     *,
     conn_provider: Callable[[], Any],
     ledger_provider: Callable[[Any], MoteurEcrituresComptables],
     org_exists_provider: Callable[[UUID], bool],
+    env_mode: EnvironmentMode = EnvironmentMode.DEV,
+    jwt_secret: str | None = None,
+    audit_logger: AuditLogger | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["engines"])
-
-    def _acteur_ou_400(x_actor_id: str | None) -> UUID:
-        if not x_actor_id:
-            raise HTTPException(status_code=400, detail="En-tête X-Actor-Id requis.")
-        try:
-            return UUID(x_actor_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
+    logger = audit_logger or AuditLogger(allow_memory_fallback=True)
 
     def _verifier_org(organization_id: UUID) -> None:
         if not org_exists_provider(organization_id):
             raise HTTPException(status_code=404, detail="Organisation introuvable.")
 
+    def _resoudre_acteur(
+        *,
+        organization_id: UUID,
+        authorization: str | None,
+        x_actor_id: str | None,
+        action: str,
+        required: bool = True,
+    ) -> UUID | None:
+        if env_mode == EnvironmentMode.DEV and not authorization:
+            if not x_actor_id:
+                if not required:
+                    return None
+                raise HTTPException(status_code=400, detail="En-tête X-Actor-Id requis.")
+            try:
+                actor_uuid = UUID(x_actor_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
+            dev_actor = AuthenticatedActor(
+                actor_id=str(actor_uuid),
+                organization_id=str(organization_id),
+                roles=frozenset({Role.EXPERT_COMPTABLE.value}),
+                mfa_verified=True,
+            )
+            try:
+                authorize_action(dev_actor, action, target_organization_id=str(organization_id))
+            except PermissionDeniedError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            return actor_uuid
+
+        headers: dict[str, str] = {}
+        if authorization:
+            headers["Authorization"] = authorization
+        if x_actor_id:
+            headers["X-Actor-Id"] = x_actor_id
+
+        try:
+            actor = resolve_actor_context(
+                headers,
+                env_mode=env_mode,
+                jwt_secret=jwt_secret,
+            )
+            authorize_action(actor, action, target_organization_id=str(organization_id))
+        except AuthContextError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except PermissionDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        return _actor_id_to_uuid(actor.actor_id)
+
+    def _tracer_audit(
+        *,
+        organization_id: UUID,
+        acteur_id: UUID,
+        entity_type: str,
+        entity_id: str,
+        action: str,
+        payload: dict[str, Any],
+        rule_version: str = "2026.1",
+    ) -> None:
+        try:
+            logger.append(
+                organization_id=str(organization_id),
+                entity_type=entity_type,
+                entity_id=entity_id,
+                action=action,
+                actor_type="EXPERT",
+                actor_id=str(acteur_id),
+                payload=payload,
+                rule_version=rule_version,
+                prefer_memory_fallback=True,
+            )
+        except Exception:
+            pass
+
     @router.post("/organisations/{organization_id}/tva/ca3/calcul")
-    def ca3_calcul(organization_id: UUID, payload: CA3Request) -> dict[str, Any]:
+    def ca3_calcul(
+        organization_id: UUID,
+        payload: CA3Request,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    ) -> dict[str, Any]:
         _verifier_org(organization_id)
+        if authorization or (env_mode != EnvironmentMode.DEV and x_actor_id):
+            _resoudre_acteur(
+                organization_id=organization_id,
+                authorization=authorization,
+                x_actor_id=x_actor_id,
+                action="tva.ca3.read",
+                required=False,
+            )
         conn = conn_provider()
         moteur = MoteurTVACA3(conn=conn, moteur_compta=ledger_provider(conn))
         res = moteur.calculer_ca3(
@@ -177,10 +277,18 @@ def build_engines_router(
     def ca3_liquidation(
         organization_id: UUID,
         payload: CA3Request,
+        authorization: str | None = Header(default=None, alias="Authorization"),
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
-        acteur_id = _acteur_ou_400(x_actor_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id,
+            authorization=authorization,
+            x_actor_id=x_actor_id,
+            action="tva.ca3.liquidate",
+            required=True,
+        )
+        assert acteur_id is not None
         conn = conn_provider()
         moteur = MoteurTVACA3(conn=conn, moteur_compta=ledger_provider(conn))
         try:
@@ -193,14 +301,34 @@ def build_engines_router(
             )
         except EcritureBloqueeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return res.to_dict()
+        data = res.to_dict()
+        _tracer_audit(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            entity_type="tva_ca3_liquidation",
+            entity_id=payload.periode,
+            action="CA3_LIQUIDATED",
+            payload={"periode": payload.periode, "bareme_version": payload.bareme_version},
+            rule_version=payload.bareme_version,
+        )
+        return data
 
     @router.post("/organisations/{organization_id}/fiscal-social/bilan")
     def fiscal_social_bilan(
         organization_id: UUID,
         payload: FiscalSocialRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
+        if authorization or (env_mode != EnvironmentMode.DEV and x_actor_id):
+            _resoudre_acteur(
+                organization_id=organization_id,
+                authorization=authorization,
+                x_actor_id=x_actor_id,
+                action="fiscal_social.read",
+                required=False,
+            )
         conn = conn_provider()
         moteur = MoteurFiscalSocial(conn=conn, moteur_compta=ledger_provider(conn))
         res = moteur.calculer_bilan(
@@ -219,10 +347,18 @@ def build_engines_router(
     def fiscal_social_ecritures(
         organization_id: UUID,
         payload: FiscalSocialRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
-        acteur_id = _acteur_ou_400(x_actor_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id,
+            authorization=authorization,
+            x_actor_id=x_actor_id,
+            action="fiscal_social.post_entries",
+            required=True,
+        )
+        assert acteur_id is not None
         conn = conn_provider()
         moteur = MoteurFiscalSocial(conn=conn, moteur_compta=ledger_provider(conn))
         res = moteur.generer_ecritures_et_snapshot(
@@ -236,17 +372,34 @@ def build_engines_router(
             subventions_a_deduire_annuelles=payload.subventions_a_deduire_annuelles,
             dividendes_distribues_periode=payload.dividendes_distribues_periode,
         )
-        return res.to_dict()
+        data = res.to_dict()
+        _tracer_audit(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            entity_type="fiscal_social_snapshot",
+            entity_id=payload.periode,
+            action="FISCAL_SOCIAL_POSTED",
+            payload={"periode": payload.periode},
+        )
+        return data
 
     @router.post("/organisations/{organization_id}/crm/documents/{document_id}/comptabiliser")
     def crm_comptabiliser_document(
         organization_id: UUID,
         document_id: UUID,
         payload: ComptabiliserDocRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, str]:
         _verifier_org(organization_id)
-        acteur_id = _acteur_ou_400(x_actor_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id,
+            authorization=authorization,
+            x_actor_id=x_actor_id,
+            action="crm.document.post",
+            required=True,
+        )
+        assert acteur_id is not None
         conn = conn_provider()
         moteur = MoteurCRMBanqueIA(conn=conn, moteur_compta=ledger_provider(conn))
         try:
@@ -261,16 +414,32 @@ def build_engines_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _tracer_audit(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            entity_type="crm_document",
+            entity_id=str(document_id),
+            action="DOCUMENT_POSTED",
+            payload={"ecriture_comptable_id": str(ecriture_id)},
+        )
         return {"document_id": str(document_id), "ecriture_comptable_id": str(ecriture_id)}
 
     @router.post("/organisations/{organization_id}/banque/rapprocher")
     def banque_rapprocher(
         organization_id: UUID,
         payload: RapprochementRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
-        acteur_id = _acteur_ou_400(x_actor_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id,
+            authorization=authorization,
+            x_actor_id=x_actor_id,
+            action="bank.reconcile",
+            required=True,
+        )
+        assert acteur_id is not None
         conn = conn_provider()
         moteur = MoteurCRMBanqueIA(conn=conn, moteur_compta=ledger_provider(conn))
         mvt = MouvementBancaireCandidat(
@@ -302,6 +471,14 @@ def build_engines_router(
             periode_reglement=payload.periode_reglement,
             mouvement=mvt,
             candidats=candidats,
+        )
+        _tracer_audit(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            entity_type="bank_movement",
+            entity_id=str(res.mouvement_id),
+            action="BANK_RECONCILED",
+            payload={"statut": res.statut_rapprochement},
         )
         return {
             "mouvement_id": str(res.mouvement_id),
