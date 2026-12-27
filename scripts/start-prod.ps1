@@ -1,10 +1,10 @@
-@'
-param(
+﻿param(
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 8000,
     [string]$JwtSecret = $env:JWT_SECRET,
     [string]$WebhookSecret = $env:WEBHOOK_SIGNING_SECRET,
-    [int]$WebhookMaxAgeSeconds = 300
+    [int]$WebhookMaxAgeSeconds = 300,
+    [switch]$Foreground
 )
 
 Set-StrictMode -Version Latest
@@ -39,23 +39,39 @@ $envMap = @{
     WEBHOOK_MAX_AGE_SECONDS = [string]$WebhookMaxAgeSeconds
 }
 
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $pythonExe
-$psi.Arguments = "-m uvicorn app.api.main:app --host $BindHost --port $Port"
-$psi.WorkingDirectory = $repoRoot
-$psi.UseShellExecute = $false
-
-foreach ($kv in $envMap.GetEnumerator()) {
-    $psi.EnvironmentVariables[$kv.Key] = $kv.Value
+if ($Foreground) {
+    foreach ($kv in $envMap.GetEnumerator()) {
+        Set-Item -Path "Env:$($kv.Key)" -Value $kv.Value
+    }
+    Set-Location $repoRoot
+    & $pythonExe -m uvicorn app.api.main:app --host $BindHost --port $Port
+    exit $LASTEXITCODE
 }
 
-Write-Host "Demarrage PROD Uvicorn sur http://${BindHost}:${Port} (environnement isole)..."
-$proc = [System.Diagnostics.Process]::Start($psi)
-Start-Sleep -Seconds 2
+$logDir = Join-Path $repoRoot "logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$outLog = Join-Path $logDir "uvicorn-prod-$Port.out.log"
+$errLog = Join-Path $logDir "uvicorn-prod-$Port.err.log"
 
-if ($proc.HasExited) {
-    throw "Uvicorn s'est arrete immediatement (code: $($proc.ExitCode))."
+$envPrefix = ($envMap.GetEnumerator() | ForEach-Object { "`$env:$($_.Key)='$($_.Value.Replace("'","''"))'" }) -join "; "
+$cmd = "Set-Location '$repoRoot'; $envPrefix; & '$pythonExe' -m uvicorn app.api.main:app --host $BindHost --port $Port 1>> '$outLog' 2>> '$errLog'"
+
+$proc = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $cmd) -PassThru -WindowStyle Hidden
+
+$ready = $false
+for ($i = 0; $i -lt 15; $i++) {
+    Start-Sleep -Milliseconds 500
+    $listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    if ($listening) {
+        $ready = $true
+        break
+    }
 }
 
-Write-Host "API PROD demarree (PID: $($proc.Id)). Arret : Stop-Process -Id $($proc.Id)"
-'@ | Set-Content -Path "scripts\start-prod.ps1" -Encoding UTF8
+if (-not $ready) {
+    Write-Host "Echec du demarrage PROD sur ${BindHost}:${Port}. Dernieres erreurs :"
+    if (Test-Path $errLog) { Get-Content $errLog -Tail 25 }
+    throw "Uvicorn n'ecoute pas sur le port $Port."
+}
+
+Write-Host "API PROD demarree (PID: $($proc.Id), logs: $outLog / $errLog). Arret : Stop-Process -Id $($proc.Id)"
