@@ -125,6 +125,21 @@ def _resoudre_env_mode() -> EnvironmentMode:
     return EnvironmentMode.DEV
 
 
+def _construire_audit_logger(
+    *,
+    env_mode: EnvironmentMode,
+    database_url: str,
+) -> AuditLogger:
+    allow_memory_fallback = env_mode in (EnvironmentMode.DEV, EnvironmentMode.TEST)
+    try:
+        return AuditLogger(
+            connection_factory=lambda: psycopg.connect(database_url, autocommit=True),
+            allow_memory_fallback=allow_memory_fallback,
+        )
+    except TypeError:
+        return AuditLogger(allow_memory_fallback=allow_memory_fallback)
+
+
 @dataclass
 class _AuditMemoire:
     entries: list[dict[str, Any]] = field(default_factory=list)
@@ -198,7 +213,7 @@ _repository = PostgresMandateRepository(conn=_conn)
 _audit = _AuditMemoire()
 _journal_audit = PostgresAuditJournal(conn=_conn, table_name="journal_audit")
 _pg_audit = MandateAuditRecorder(journal=_journal_audit)
-_audit_logger = AuditLogger(allow_memory_fallback=True)
+_audit_logger = _construire_audit_logger(env_mode=_env_mode, database_url=_database_url)
 _profil_tarifaire_store = PostgresProfilTarifaireStore(conn=_conn, delai_grace_jours=7)
 
 _service = TenancyMandateService(
