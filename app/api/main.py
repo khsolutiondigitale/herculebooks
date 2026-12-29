@@ -245,7 +245,7 @@ _garde = GardeAccesTenant(service=_service)
 _audit_acteur = uuid4()
 _org_demo, _cabinet_demo, _mandat_demo = _initialiser_demo(_conn, _service, _audit_acteur)
 
-app = FastAPI(title="KH Solutions CRM Compta IA - API")
+app = FastAPI(title="HERCULbooks - API")
 app.include_router(
     build_engines_router(
         conn_provider=lambda: _conn,

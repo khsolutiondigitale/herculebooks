@@ -1,7 +1,13 @@
 from __future__ import annotations
 
-from datetime import date
+import base64
+import os
+import tempfile
+from contextlib import nullcontext
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -29,6 +35,11 @@ from app.modules.tenancy_mandates.fiscal_contract import (
     StatutDirigeant,
 )
 from app.modules.tenancy_mandates.fiscal_social_engine import MoteurFiscalSocial
+from app.modules.tenancy_mandates.ingestion_ia import PipelineIngestionIA
+from app.modules.tenancy_mandates.mail_collector import (
+    ClientMailLecture,
+    CollecteurMailIngestion,
+)
 from app.modules.tenancy_mandates.tva_ca3_engine import MoteurTVACA3
 from app.security import (
     AuthContextError,
@@ -116,6 +127,24 @@ class RapprochementRequest(BaseModel):
     candidats: list[CandidatDocPayload] = Field(default_factory=list)
 
 
+class IngestionPieceRequest(BaseModel):
+    acteur_id: UUID
+    source_type: str = Field(min_length=1, max_length=32)
+    nom_fichier: str = Field(min_length=1, max_length=255)
+    mime_type: str = Field(min_length=1, max_length=128)
+    contenu_base64: str = Field(min_length=1)
+    periode_cible: str = Field(min_length=1, max_length=16)
+    source_ref: str | None = Field(default=None, max_length=255)
+    texte_ocr: str | None = None
+    auto_creer_brouillard: bool = True
+
+
+class SynchroMailRequest(BaseModel):
+    acteur_id: UUID
+    periode_cible: str = Field(min_length=1, max_length=16)
+    mot_de_passe_override: str | None = None
+
+
 def _to_profil(organization_id: UUID, p: ProfilFiscalPayload) -> ProfilEntiteFiscal:
     return ProfilEntiteFiscal(
         organization_id=organization_id,
@@ -159,6 +188,24 @@ def _actor_id_to_uuid(raw_actor_id: str) -> UUID:
         return uuid5(NAMESPACE_URL, f"actor:{raw_actor_id}")
 
 
+def _serialiser_resultat(obj: Any) -> Any:
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return _serialiser_resultat(asdict(obj))
+    if isinstance(obj, dict):
+        return {str(k): _serialiser_resultat(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_serialiser_resultat(v) for v in obj]
+    if isinstance(obj, UUID):
+        return str(obj)
+    if isinstance(obj, Decimal):
+        return format(obj, "f")
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
+
+
 def build_engines_router(
     *,
     conn_provider: Callable[[], Any],
@@ -167,6 +214,8 @@ def build_engines_router(
     env_mode: EnvironmentMode = EnvironmentMode.DEV,
     jwt_secret: str | None = None,
     audit_logger: AuditLogger | None = None,
+    ingestion_stockage_dir: Path | None = None,
+    mail_client_provider: Callable[[], ClientMailLecture] | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["engines"])
     logger = audit_logger or AuditLogger(allow_memory_fallback=True)
@@ -182,16 +231,23 @@ def build_engines_router(
         x_actor_id: str | None,
         action: str,
         required: bool = True,
+        acteur_id_payload: UUID | None = None,
     ) -> UUID | None:
-        if env_mode in {EnvironmentMode.DEV, EnvironmentMode.TEST} and not authorization:
-            if not x_actor_id:
+        if env_mode == EnvironmentMode.DEV and not authorization:
+            raw_actor = x_actor_id or (str(acteur_id_payload) if acteur_id_payload else None)
+            if not raw_actor:
                 if not required:
                     return None
                 raise HTTPException(status_code=400, detail="En-tête X-Actor-Id requis.")
             try:
-                actor_uuid = UUID(x_actor_id)
+                actor_uuid = UUID(raw_actor)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="X-Actor-Id invalide.") from exc
+            if acteur_id_payload is not None and actor_uuid != acteur_id_payload:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Incohérence entre l'acteur authentifié et acteur_id.",
+                )
             dev_actor = AuthenticatedActor(
                 actor_id=str(actor_uuid),
                 organization_id=str(organization_id),
@@ -222,7 +278,13 @@ def build_engines_router(
         except PermissionDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-        return _actor_id_to_uuid(actor.actor_id)
+        resolved_uuid = _actor_id_to_uuid(actor.actor_id)
+        if acteur_id_payload is not None and resolved_uuid != acteur_id_payload:
+            raise HTTPException(
+                status_code=403,
+                detail="Incohérence entre l'acteur authentifié et acteur_id.",
+            )
+        return resolved_uuid
 
     def _tracer_audit(
         *,
@@ -249,6 +311,37 @@ def build_engines_router(
         except Exception:
             pass
 
+    def _resoudre_stockage_dir() -> Path:
+        if ingestion_stockage_dir is not None:
+            return ingestion_stockage_dir
+        base = Path(os.getenv("HERCULBOOKS_INGESTION_DIR", tempfile.gettempdir()))
+        return base / "herculbooks_pieces"
+
+    def _executer_avec_contexte_rls(
+        conn: Any,
+        organization_id: UUID,
+        fn: Callable[[], Any],
+    ) -> Any:
+        had_autocommit = bool(getattr(conn, "autocommit", False))
+        tx_ctx = conn.transaction() if had_autocommit else nullcontext()
+        try:
+            with tx_ctx:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT set_config('app.current_org_id', %s, true);",
+                        (str(organization_id),),
+                    )
+                return fn()
+        finally:
+            if had_autocommit:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT set_config('app.current_org_id', '', false);"
+                        )
+                except Exception:
+                    pass
+
     @router.post("/organisations/{organization_id}/tva/ca3/calcul")
     def ca3_calcul(
         organization_id: UUID,
@@ -257,7 +350,7 @@ def build_engines_router(
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
-        if authorization or (env_mode not in {EnvironmentMode.DEV, EnvironmentMode.TEST} and x_actor_id):
+        if authorization or (env_mode != EnvironmentMode.DEV and x_actor_id):
             _resoudre_acteur(
                 organization_id=organization_id,
                 authorization=authorization,
@@ -321,7 +414,7 @@ def build_engines_router(
         x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
     ) -> dict[str, Any]:
         _verifier_org(organization_id)
-        if authorization or (env_mode not in {EnvironmentMode.DEV, EnvironmentMode.TEST} and x_actor_id):
+        if authorization or (env_mode != EnvironmentMode.DEV and x_actor_id):
             _resoudre_acteur(
                 organization_id=organization_id,
                 authorization=authorization,
@@ -492,5 +585,160 @@ def build_engines_router(
             ),
             "motif": res.motif,
         }
+
+    @router.post("/organisations/{organization_id}/ingestion/pieces")
+    def ingerer_piece_ia(
+        organization_id: UUID,
+        payload: IngestionPieceRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    ) -> dict[str, Any]:
+        _verifier_org(organization_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id,
+            authorization=authorization,
+            x_actor_id=x_actor_id,
+            action="ingestion.piece.create",
+            required=True,
+            acteur_id_payload=payload.acteur_id,
+        )
+        assert acteur_id is not None
+
+        try:
+            contenu_bytes = base64.b64decode(payload.contenu_base64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="contenu_base64 invalide.") from exc
+
+        if not contenu_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Le contenu décodé du fichier est vide.",
+            )
+
+        nom_fichier = Path(payload.nom_fichier).name
+        if not nom_fichier:
+            raise HTTPException(status_code=400, detail="nom_fichier invalide.")
+
+        conn = conn_provider()
+        moteur = ledger_provider(conn)
+        stockage_dir = _resoudre_stockage_dir()
+        stockage_dir.mkdir(parents=True, exist_ok=True)
+
+        pipeline = PipelineIngestionIA(
+            conn=conn,
+            moteur_compta=moteur,
+            stockage_dir=stockage_dir,
+        )
+
+        res = _executer_avec_contexte_rls(
+            conn,
+            organization_id,
+            lambda: pipeline.ingerere_piece(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                source_type=payload.source_type,
+                nom_fichier=nom_fichier,
+                mime_type=payload.mime_type,
+                contenu_bytes=contenu_bytes,
+                periode_cible=payload.periode_cible,
+                source_ref=payload.source_ref,
+                texte_ocr=payload.texte_ocr,
+                auto_creer_brouillard=payload.auto_creer_brouillard,
+            ),
+        )
+
+        piece_id = getattr(res, "piece_id", None)
+        statut = getattr(res, "statut", None)
+        _tracer_audit(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            entity_type="piece_justificative",
+            entity_id=str(piece_id) if piece_id is not None else "",
+            action="INGESTION_PIECE_CREATED",
+            payload={
+                "statut": statut,
+                "periode_cible": payload.periode_cible,
+                "nom_fichier": nom_fichier,
+            },
+        )
+        return _serialiser_resultat(res)
+
+    @router.post("/organisations/{organization_id}/mail/boites/{boite_id}/synchroniser")
+    def synchroniser_boite_mail(
+        organization_id: UUID,
+        boite_id: UUID,
+        payload: SynchroMailRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    ) -> dict[str, Any]:
+        _verifier_org(organization_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id,
+            authorization=authorization,
+            x_actor_id=x_actor_id,
+            action="mail.boite.sync",
+            required=True,
+            acteur_id_payload=payload.acteur_id,
+        )
+        assert acteur_id is not None
+
+        conn = conn_provider()
+        moteur = ledger_provider(conn)
+        stockage_dir = _resoudre_stockage_dir()
+        stockage_dir.mkdir(parents=True, exist_ok=True)
+
+        pipeline = PipelineIngestionIA(
+            conn=conn,
+            moteur_compta=moteur,
+            stockage_dir=stockage_dir,
+        )
+        client_mail = (
+            mail_client_provider() if mail_client_provider is not None else None
+        )
+        collecteur = CollecteurMailIngestion(
+            conn=conn,
+            pipeline=pipeline,
+            client_mail=client_mail,
+        )
+
+        def _run_sync() -> Any:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT actif
+                    FROM public.boites_mail_config
+                    WHERE id = %s AND organization_id = %s;
+                    """,
+                    (str(boite_id), str(organization_id)),
+                )
+                row = cur.fetchone()
+            if row is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Boîte mail introuvable pour cette organisation.",
+                )
+            if not bool(row[0]):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Boîte mail inactive.",
+                )
+            return collecteur.synchroniser_boite(
+                boite_id=boite_id,
+                acteur_id=acteur_id,
+                periode_cible=payload.periode_cible,
+                mot_de_passe_override=payload.mot_de_passe_override,
+            )
+
+        rapport = _executer_avec_contexte_rls(conn, organization_id, _run_sync)
+
+        _tracer_audit(
+            organization_id=organization_id,
+            acteur_id=acteur_id,
+            entity_type="boite_mail",
+            entity_id=str(boite_id),
+            action="MAIL_BOITE_SYNCED",
+            payload={"periode_cible": payload.periode_cible},
+        )
+        return _serialiser_resultat(rapport)
 
     return router
