@@ -1,4 +1,4 @@
-﻿-- Migration 010 : Role applicatif restreint app_rw (sans BYPASSRLS, journal_audit append-only)
+﻿-- Migration 010 : Role applicatif restreint app_rw (sans NOBYPASSRLS, journal_audit append-only)
 -- Definir le mot de passe hors dépôt via : ALTER ROLE app_rw WITH PASSWORD '...';
 
 DO $$

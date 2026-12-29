@@ -537,8 +537,22 @@ def post_emettre_facture(
     return JSONResponse(status_code=201, content=facture.to_dict())
 
 
+def _verifier_org_header(organization_id: UUID, x_organization_id: str | None) -> None:
+    if x_organization_id:
+        try:
+            header_org_id = UUID(x_organization_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="X-Organization-Id invalide.") from exc
+        if header_org_id != organization_id:
+            raise HTTPException(
+                status_code=403,
+                detail="X-Organization-Id incompatible avec l'organisation.",
+            )
+
+
 @app.get("/organisations/{organization_id}/factures/{periode}")
-def get_facture(organization_id: UUID, periode: str) -> JSONResponse:
+def get_facture(organization_id: UUID, periode: str, x_organization_id: str | None = Header(default=None)) -> JSONResponse:
+    _verifier_org_header(organization_id, x_organization_id)
     facture = _moteur_facturation.recuperer_facture(
         organization_id=organization_id,
         periode=periode,
@@ -554,7 +568,9 @@ def get_lister_ecritures(
     periode: str | None = None,
     journal_code: str | None = None,
     statut: str | None = None,
+    x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
+    _verifier_org_header(organization_id, x_organization_id)
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
@@ -658,7 +674,9 @@ def post_valider_ecriture(
 def get_statut_periode(
     organization_id: UUID,
     periode: str,
+    x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
+    _verifier_org_header(organization_id, x_organization_id)
     _valider_periode(periode)
     try:
         etat = _moteur_compta.statut_periode(
@@ -707,7 +725,9 @@ def get_balance_generale(
     periode: str | None = None,
     inclure_brouillard: bool = False,
     format: str = "json",
+    x_organization_id: str | None = Header(default=None),
 ) -> Response:
+    _verifier_org_header(organization_id, x_organization_id)
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
@@ -742,7 +762,9 @@ def get_grand_livre(
     journal_code: str | None = None,
     inclure_brouillard: bool = False,
     format: str = "json",
+    x_organization_id: str | None = Header(default=None),
 ) -> Response:
+    _verifier_org_header(organization_id, x_organization_id)
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
@@ -780,7 +802,9 @@ def get_synthese_etats_financiers(
     periode: str | None = None,
     inclure_brouillard: bool = False,
     format: str = "json",
+    x_organization_id: str | None = Header(default=None),
 ) -> Response:
+    _verifier_org_header(organization_id, x_organization_id)
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
@@ -810,7 +834,9 @@ def get_synthese_etats_financiers(
 def get_export_fec(
     organization_id: UUID,
     periode: str | None = None,
+    x_organization_id: str | None = Header(default=None),
 ) -> Response:
+    _verifier_org_header(organization_id, x_organization_id)
     org = _service.repository.get_organisation(organization_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Organisation introuvable.")
