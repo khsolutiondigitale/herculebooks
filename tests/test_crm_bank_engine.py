@@ -109,3 +109,39 @@ def test_rapprochement_sens_incompatible_marque_ecart():
     assert res.document_commercial_id is None
     assert res.ecriture_reglement_id is None
     assert len(compta.appels) == 0
+
+
+def test_verifier_fusible_cabinet_periode_et_mandat():
+    import pytest
+    from uuid import uuid4
+    from app.modules.tenancy_mandates.crm_bank_engine import MoteurCRMBanqueIA
+
+    org_id = uuid4()
+
+    class _ConnPeriodeClose:
+        def execute(self, sql, params=None):
+            class _Cur:
+                def fetchone(self):
+                    return ("CLOTUREE",) if "periodes_comptables" in sql else None
+            return _Cur()
+
+    moteur_clos = MoteurCRMBanqueIA(conn=_ConnPeriodeClose(), moteur_compta=_MoteurComptaFake())
+    with pytest.raises(ValueError):
+        moteur_clos.verifier_fusible_cabinet(
+            organization_id=org_id,
+            periode_reglement="2026-12",
+        )
+
+    class _ConnSansMandat:
+        def execute(self, sql, params=None):
+            class _Cur:
+                def fetchone(self):
+                    return None
+            return _Cur()
+
+    moteur_sans_mandat = MoteurCRMBanqueIA(conn=_ConnSansMandat(), moteur_compta=_MoteurComptaFake())
+    with pytest.raises(PermissionError):
+        moteur_sans_mandat.verifier_fusible_cabinet(
+            organization_id=org_id,
+            exiger_visa_cabinet=True,
+        )

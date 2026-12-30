@@ -6,3 +6,6 @@ __pycache__/
 
 logs/
 
+
+herculebooks_export.txt
+export_part_*.txt

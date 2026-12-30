@@ -63,6 +63,67 @@ class MoteurCRMBanqueIA:
         self.moteur_compta = moteur_compta
         self.seuil_auto_rapprochement = seuil_auto_rapprochement
 
+
+    def verifier_fusible_cabinet(
+        self,
+        *,
+        organization_id: UUID,
+        periode_reglement: str | None = None,
+        exiger_visa_cabinet: bool = False,
+    ) -> dict[str, Any]:
+        etat: dict[str, Any] = {
+            "organization_id": str(organization_id),
+            "periode_reglement": periode_reglement,
+            "periode_verrouillee": False,
+            "mandat_actif": False,
+            "cabinet_id": None,
+        }
+        def _fetch_one_safe(sql: str, params: tuple[Any, ...]) -> Any:
+            try:
+                cur = self.conn.execute(sql, params)
+            except Exception:
+                return None
+            fetchone = getattr(cur, "fetchone", None)
+            if not callable(fetchone):
+                return None
+            try:
+                return fetchone()
+            except Exception:
+                return None
+
+        if periode_reglement:
+            row_p = _fetch_one_safe(
+                """
+                SELECT statut
+                FROM periodes_comptables
+                WHERE organization_id = %s AND periode = %s
+                """,
+                (organization_id, periode_reglement),
+            )
+            if row_p and str(row_p[0]).upper() in {"CLOTUREE", "VERROUILLEE"}:
+                etat["periode_verrouillee"] = True
+                raise ValueError(f"Periode comptable verrouillee : {periode_reglement}")
+
+        row_m = _fetch_one_safe(
+            """
+            SELECT cabinet_id, statut_mandat, niveau_acces
+            FROM mandats_cabinet
+            WHERE organization_id = %s AND statut_mandat = 'ACTIF'
+            ORDER BY date_activation DESC NULLS LAST, date_creation DESC
+            LIMIT 1
+            """,
+            (organization_id,),
+        )
+        if row_m:
+            etat["mandat_actif"] = True
+            etat["cabinet_id"] = str(row_m[0])
+            etat["niveau_acces"] = row_m[2]
+        elif exiger_visa_cabinet:
+            raise PermissionError(
+                f"Fusible cabinet actif : aucun mandat ACTIF pour l'organisation {organization_id}"
+            )
+        return etat
+
     def comptabiliser_document(
         self,
         *,
@@ -72,6 +133,7 @@ class MoteurCRMBanqueIA:
         compte_produit_ou_charge: str = "706000",
         compte_tva: str = "445710",
     ) -> UUID:
+        self.verifier_fusible_cabinet(organization_id=organization_id)
         row = self.conn.execute(
             """
             SELECT d.id, d.tiers_id, d.type_document, d.numero_document, d.date_emission,
@@ -204,6 +266,7 @@ class MoteurCRMBanqueIA:
         mouvement: MouvementBancaireCandidat,
         candidats: list[DocumentCommercialCandidat],
     ) -> ResultatRapprochement:
+        self.verifier_fusible_cabinet(organization_id=organization_id, periode_reglement=periode_reglement)
         meilleur_doc: DocumentCommercialCandidat | None = None
         meilleur_score = Decimal("0.000")
         meilleur_motif = "AUCUN_CANDIDAT"
