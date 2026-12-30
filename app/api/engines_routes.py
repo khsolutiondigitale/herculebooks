@@ -496,17 +496,23 @@ def build_engines_router(
         conn = conn_provider()
         moteur = MoteurCRMBanqueIA(conn=conn, moteur_compta=ledger_provider(conn))
         try:
+            exiger_visa = os.getenv("HERCULBOOKS_EXIGER_VISA_CABINET", "0").strip().lower() in {"1", "true", "yes"}
             ecriture_id = moteur.comptabiliser_document(
                 organization_id=organization_id,
                 acteur_id=acteur_id,
                 document_id=document_id,
                 compte_produit_ou_charge=payload.compte_produit_ou_charge,
                 compte_tva=payload.compte_tva,
+                exiger_visa_cabinet=exiger_visa,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            msg = str(exc).lower()
+            status = 423 if ("verrouillee" in msg or "cloturee" in msg) else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
         _tracer_audit(
             organization_id=organization_id,
             acteur_id=acteur_id,

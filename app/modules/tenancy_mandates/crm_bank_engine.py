@@ -132,8 +132,12 @@ class MoteurCRMBanqueIA:
         document_id: UUID,
         compte_produit_ou_charge: str = "706000",
         compte_tva: str = "445710",
+        exiger_visa_cabinet: bool = False,
     ) -> UUID:
-        self.verifier_fusible_cabinet(organization_id=organization_id)
+        self.verifier_fusible_cabinet(
+            organization_id=organization_id,
+            exiger_visa_cabinet=exiger_visa_cabinet,
+        )
         row = self.conn.execute(
             """
             SELECT d.id, d.tiers_id, d.type_document, d.numero_document, d.date_emission,
