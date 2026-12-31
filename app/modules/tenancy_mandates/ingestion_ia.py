@@ -19,6 +19,60 @@ from app.modules.tenancy_mandates.extraction_texte import extraire_texte_documen
 
 QUANT_CENT = Decimal("0.01")
 
+TAUX_TVA_CONNUS = (Decimal("0"), Decimal("2.10"), Decimal("5.50"),
+                   Decimal("10.00"), Decimal("20.00"))
+
+def compte_tva_ventile(compte_tva: str, taux: Decimal) -> str:
+    """445660 + 20% -> 44566200 ; 445710 + 5,5% -> 44571055."""
+    return compte_tva[:5] + f"{int(taux * 10):03d}"
+
+def construire_lignes_ventilees(*, journal, est_avoir, ht, tva_val, ttc,
+                                compte_charge, compte_tva, compte_tiers,
+                                nom_tiers, nom_fichier, lignes_tva):
+    """Ventile charge/produit et TVA par taux si le detail est coherent."""
+    segments = []
+    if lignes_tva:
+        try:
+            detail = [(Decimal(str(l["base_ht"])), Decimal(str(l["montant_tva"])),
+                       Decimal(str(l["taux"]))) for l in lignes_tva]
+        except Exception:
+            detail = []
+        if (detail
+                and sum(d[0] for d in detail) == ht
+                and sum(d[1] for d in detail) == tva_val):
+            segments = detail
+    if not segments:
+        segments = [(ht, tva_val, None)]
+
+    charge_au_debit = (journal == "AC") != est_avoir
+    zero = Decimal("0.00")
+    lignes = []
+    ligne_tiers = LigneEcritureInput(
+        compte_pcg=compte_tiers,
+        debit=zero if charge_au_debit else ttc,
+        credit=ttc if charge_au_debit else zero,
+        libelle_ligne=nom_tiers)
+    if not charge_au_debit:
+        lignes.append(ligne_tiers)
+    for base, tva_ligne, taux in segments:
+        suffixe = f" {taux.normalize():f}%" if taux is not None else ""
+        lignes.append(LigneEcritureInput(
+            compte_pcg=compte_charge,
+            debit=base if charge_au_debit else zero,
+            credit=zero if charge_au_debit else base,
+            libelle_ligne=f"{nom_fichier}{suffixe}"))
+        if tva_ligne > 0:
+            lignes.append(LigneEcritureInput(
+                compte_pcg=(compte_tva_ventile(compte_tva, taux)
+                            if taux is not None else compte_tva),
+                debit=tva_ligne if charge_au_debit else zero,
+                credit=zero if charge_au_debit else tva_ligne,
+                libelle_ligne=f"TVA{suffixe}"))
+    if charge_au_debit:
+        lignes.append(ligne_tiers)
+    return lignes
+
+
 
 class ExtracteurDocumentIA(Protocol):
     """Adaptateur IA/OCR (remplaçable par Vision/LLM ou mock déterministe en test)."""
@@ -112,6 +166,41 @@ class ExtracteurHeuristiqueIA:
             texte, r"(?:HT|NET)\b[^0-9]{0,15}?" + montant + r"(?!\d)(?!\s*%)"
         )
 
+        # Tableau TVA aplati par l'extraction PDF : "code base taux montant"
+        # ex. "1 282,59 20,00 56,52" (le 1 est le code taux, pas un millier).
+        # Prioritaire sur les regex generiques, somme les lignes (multi-taux).
+        _m = r"(\d{1,3}(?:[ \u00a0\u202f]\d{3})*,\d{2}|\d+,\d{2})"
+        lignes_tva_detail: list[dict] = []
+        lignes_tva = re.findall(
+            r"(?m)(?:^|[ \t])\d[ \t]+" + _m + r"[ \t]+(\d{1,2},\d{2})[ \t]+" + _m + r"[ \t]*$",
+            texte,
+        )
+        if lignes_tva:
+            def _dec(s: str) -> Decimal:
+                return Decimal(re.sub(r"[ \u00a0\u202f]", "", s).replace(",", "."))
+            base_tot = Decimal("0.00")
+            tva_tot = Decimal("0.00")
+            tableau_valide = True
+            for base_s, taux_s, tva_s in lignes_tva:
+                base, taux, tva_ligne = _dec(base_s), _dec(taux_s), _dec(tva_s)
+                if taux not in {Decimal("0"), Decimal("2.10"), Decimal("5.50"),
+                                Decimal("10.00"), Decimal("20.00")}:
+                    tableau_valide = False
+                    break
+                if abs(base * taux / Decimal("100") - tva_ligne) > Decimal("0.02"):
+                    tableau_valide = False
+                    break
+                base_tot += base
+                tva_tot += tva_ligne
+            if tableau_valide:
+                ht = base_tot.quantize(QUANT_CENT)
+                tva = tva_tot.quantize(QUANT_CENT)
+                lignes_tva_detail = [
+                    {"taux": f"{_dec(t):.2f}", "base_ht": f"{_dec(b):.2f}",
+                     "montant_tva": f"{_dec(m):.2f}"}
+                    for b, t, m in lignes_tva
+                ]
+
         if ttc is not None and ht is None and tva is not None:
             ht = (ttc - tva).quantize(QUANT_CENT)
         if ht is not None and ttc is None and tva is not None:
@@ -154,6 +243,14 @@ class ExtracteurHeuristiqueIA:
             score += Decimal("0.05")
         confiance = min(score, Decimal("0.990")).quantize(Decimal("0.001"))
 
+        if not lignes_tva_detail and ht is not None and ht > 0 and tva is not None:
+            taux_deduit = min(TAUX_TVA_CONNUS,
+                              key=lambda t: abs(ht * t / Decimal("100") - tva))
+            if abs(ht * taux_deduit / Decimal("100") - tva) <= Decimal("0.02"):
+                lignes_tva_detail = [{"taux": f"{taux_deduit:.2f}",
+                                      "base_ht": f"{ht:.2f}",
+                                      "montant_tva": f"{tva:.2f}"}]
+
         return {
             "type_document": type_doc,
             "journal_suggere": journal,
@@ -165,6 +262,7 @@ class ExtracteurHeuristiqueIA:
             "montant_ht": f"{ht:.2f}" if ht is not None else None,
             "montant_tva": f"{tva:.2f}" if tva is not None else None,
             "montant_ttc": f"{ttc:.2f}" if ttc is not None else None,
+            "lignes_tva": lignes_tva_detail,
             "compte_charge_pcg": compte_charge,
             "compte_tva_pcg": compte_tva,
             "compte_tiers_pcg": compte_tiers,
@@ -419,29 +517,13 @@ class PipelineIngestionIA:
             compte_tiers = extraction.get("compte_tiers_pcg") or ("401000" if journal == "AC" else "411000")
 
             est_avoir = type_doc == "AVOIR"
-            lignes: list[LigneEcritureInput] = []
-            if journal == "AC":
-                if not est_avoir:
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_charge, debit=ht, credit=Decimal("0.00"), libelle_ligne=nom_fichier))
-                    if tva_val > 0:
-                        lignes.append(LigneEcritureInput(compte_pcg=compte_tva, debit=tva_val, credit=Decimal("0.00"), libelle_ligne="TVA déductible"))
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_tiers, debit=Decimal("0.00"), credit=ttc, libelle_ligne=extraction.get("fournisseur_nom")))
-                else:
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_tiers, debit=ttc, credit=Decimal("0.00"), libelle_ligne=extraction.get("fournisseur_nom")))
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_charge, debit=Decimal("0.00"), credit=ht, libelle_ligne=nom_fichier))
-                    if tva_val > 0:
-                        lignes.append(LigneEcritureInput(compte_pcg=compte_tva, debit=Decimal("0.00"), credit=tva_val, libelle_ligne="TVA avoir"))
-            else:
-                if not est_avoir:
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_tiers, debit=ttc, credit=Decimal("0.00"), libelle_ligne=extraction.get("fournisseur_nom")))
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_charge, debit=Decimal("0.00"), credit=ht, libelle_ligne=nom_fichier))
-                    if tva_val > 0:
-                        lignes.append(LigneEcritureInput(compte_pcg=compte_tva, debit=Decimal("0.00"), credit=tva_val, libelle_ligne="TVA collectée"))
-                else:
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_charge, debit=ht, credit=Decimal("0.00"), libelle_ligne=nom_fichier))
-                    if tva_val > 0:
-                        lignes.append(LigneEcritureInput(compte_pcg=compte_tva, debit=tva_val, credit=Decimal("0.00"), libelle_ligne="TVA avoir"))
-                    lignes.append(LigneEcritureInput(compte_pcg=compte_tiers, debit=Decimal("0.00"), credit=ttc, libelle_ligne=extraction.get("fournisseur_nom")))
+            lignes = construire_lignes_ventilees(
+                journal=journal, est_avoir=est_avoir, ht=ht, tva_val=tva_val,
+                ttc=ttc, compte_charge=compte_charge, compte_tva=compte_tva,
+                compte_tiers=compte_tiers,
+                nom_tiers=extraction.get("fournisseur_nom"),
+                nom_fichier=nom_fichier,
+                lignes_tva=extraction.get("lignes_tva"))
 
             ecriture = self.moteur_compta.creer_ecriture(
                 organization_id=organization_id,

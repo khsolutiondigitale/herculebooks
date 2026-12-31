@@ -112,10 +112,70 @@ def test_tableau_tva_aplati_coherence():
     )
     assert r["montant_ht"] == "316.12"
     assert r["montant_tva"] == "63.22"
-    assert r["montants_incoherents"] is True
+    assert r["montants_incoherents"] is False
     assert r["fournisseur_siren"] == "804096865"
 
 def test_faux_siret_telephones_rejete():
     r = _extraire("FACTURE\nTel 179 802 009 40556\nTOTAL TTC 120,00")
     assert r["fournisseur_siret"] is None
 
+
+
+def test_tableau_tva_multi_taux():
+    r = _extraire(
+        "FOURNISSEUR X\nFACTURE 123 01/06/2026\n"
+        "N TVA IntraComm FR32804096865\n"
+        "TVA BASE TVA Taux MONTANT TVA\n"
+        "1 100,00 20,00 20,00\n"
+        "2 200,00 5,50 11,00\n"
+        "TOTAL TTC\n331,00"
+    )
+    assert r["montant_ht"] == "300.00"
+    assert r["montant_tva"] == "31.00"
+    assert r["montant_ttc"] == "331.00"
+    assert r["montants_incoherents"] is False
+
+def test_lignes_tva_detail_extraction():
+    r = _extraire(
+        "FOURNISSEUR X\nFACTURE 123 01/06/2026\n"
+        "TVA BASE TVA Taux MONTANT TVA\n"
+        "1 100,00 20,00 20,00\n"
+        "2 200,00 5,50 11,00\n"
+        "TOTAL TTC\n331,00"
+    )
+    assert r["lignes_tva"] == [
+        {"taux": "20.00", "base_ht": "100.00", "montant_tva": "20.00"},
+        {"taux": "5.50", "base_ht": "200.00", "montant_tva": "11.00"},
+    ]
+
+def test_construire_lignes_ventilees_achat_multi_taux():
+    from decimal import Decimal
+    from app.modules.tenancy_mandates.ingestion_ia import construire_lignes_ventilees
+    lignes = construire_lignes_ventilees(
+        journal="AC", est_avoir=False, ht=Decimal("300.00"),
+        tva_val=Decimal("31.00"), ttc=Decimal("331.00"),
+        compte_charge="607000", compte_tva="445660", compte_tiers="401000",
+        nom_tiers="X", nom_fichier="f.pdf",
+        lignes_tva=[{"taux": "20.00", "base_ht": "100.00", "montant_tva": "20.00"},
+                    {"taux": "5.50", "base_ht": "200.00", "montant_tva": "11.00"}])
+    comptes = [(l.compte_pcg, str(l.debit), str(l.credit)) for l in lignes]
+    assert comptes == [
+        ("607000", "100.00", "0.00"), ("44566200", "20.00", "0.00"),
+        ("607000", "200.00", "0.00"), ("44566055", "11.00", "0.00"),
+        ("401000", "0.00", "331.00"),
+    ]
+
+def test_construire_lignes_ventilees_vente_avoir():
+    from decimal import Decimal
+    from app.modules.tenancy_mandates.ingestion_ia import construire_lignes_ventilees
+    lignes = construire_lignes_ventilees(
+        journal="VE", est_avoir=True, ht=Decimal("100.00"),
+        tva_val=Decimal("20.00"), ttc=Decimal("120.00"),
+        compte_charge="707000", compte_tva="445710", compte_tiers="411000",
+        nom_tiers="X", nom_fichier="f.pdf",
+        lignes_tva=[{"taux": "20.00", "base_ht": "100.00", "montant_tva": "20.00"}])
+    comptes = [(l.compte_pcg, str(l.debit), str(l.credit)) for l in lignes]
+    assert comptes == [
+        ("707000", "100.00", "0.00"), ("44571200", "20.00", "0.00"),
+        ("411000", "0.00", "120.00"),
+    ]

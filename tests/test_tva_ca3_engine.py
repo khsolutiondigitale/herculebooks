@@ -119,3 +119,34 @@ def test_liquidation_ca3_et_blocage_doublon():
             acteur_id=uuid4(),
             date_ecriture=date(2026, 12, 26),
         )
+
+def test_ca3_detail_par_taux_et_liquidation_ventilee():
+    profil = ProfilEntiteFiscal(
+        organization_id=uuid4(), nature_personne=NaturePersonne.MORALE,
+        forme_juridique="SASU", statut_dirigeant=StatutDirigeant.ASSIMILE_SALARIE,
+        assujetti_tva=True, regime_tva=RegimeTVA.REEL_NORMAL,
+        periodicite_tva=PeriodiciteDeclarative.MENSUEL,
+        regime_imposition=RegimeImposition.IS,
+        periodicite_impot=PeriodiciteDeclarative.TRIMESTRIEL,
+        periodicite_social=PeriodiciteDeclarative.MENSUEL)
+    ec = uuid4()
+    conn = _ConnFake(rows_ecritures=[
+        (ec, "44571200", Decimal("0.00"), Decimal("200.00")),
+        (ec, "44571055", Decimal("0.00"), Decimal("11.00")),
+        (ec, "44566200", Decimal("80.00"), Decimal("0.00")),
+        (ec, "44566055", Decimal("5.50"), Decimal("0.00")),
+    ])
+    compta = _MoteurComptaFake()
+    moteur = MoteurTVACA3(conn=conn, moteur_compta=compta)
+    res = moteur.generer_od_liquidation(
+        profil=profil, periode="2026-12", acteur_id=uuid4(),
+        date_ecriture=date(2026, 12, 26))
+    assert res.tva_collectee == Decimal("211.00")
+    assert res.tva_deductible_abs == Decimal("85.50")
+    assert res.tva_nette_a_payer == Decimal("125.50")
+    detail = {d["taux"]: d for d in res.detail_par_taux}
+    assert detail["20.00"]["base_ht_collectee"] == "1000.00"
+    assert detail["5.50"]["base_ht_collectee"] == "200.00"
+    assert detail["5.50"]["tva_deductible_abs"] == "5.50"
+    comptes_soldes = {l.compte_pcg for l in compta.appels[0]["lignes"]}
+    assert {"44571200", "44571055", "44566200", "44566055", "445510"} <= comptes_soldes

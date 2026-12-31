@@ -36,6 +36,8 @@ class DeclarationCA3:
     base_ht_estimee: Decimal
     nb_ecritures_validees: int
     ecriture_liquidation_id: UUID | None = None
+    detail_par_taux: tuple[dict[str, Any], ...] = ()
+    soldes_comptes_tva: tuple[tuple[str, Decimal], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +53,7 @@ class DeclarationCA3:
             "credit_tva": f"{self.credit_tva:.2f}",
             "base_ht_estimee": f"{self.base_ht_estimee:.2f}",
             "nb_ecritures_validees": self.nb_ecritures_validees,
+            "detail_par_taux": list(self.detail_par_taux),
             "ecriture_liquidation_id": (
                 str(self.ecriture_liquidation_id) if self.ecriture_liquidation_id else None
             ),
@@ -111,6 +114,8 @@ class MoteurTVACA3:
         ded_immo = Decimal("0.00")
         ded_abs = Decimal("0.00")
         base_ht = Decimal("0.00")
+        soldes: dict[str, Decimal] = {}
+        detail: dict[str, dict[str, Decimal]] = {}
 
         for e_id, compte, debit, credit in rows:
             ecritures_ids.add(e_id)
@@ -118,12 +123,23 @@ class MoteurTVACA3:
             d = Decimal(str(debit))
             c = Decimal(str(credit))
 
+            if cpt.startswith(("44571", "44562", "44566")):
+                soldes[cpt] = soldes.get(cpt, Decimal("0.00")) + (c - d)
+            taux = (Decimal(int(cpt[5:])) / Decimal("10")
+                    if len(cpt) == 8 and cpt[5:].isdigit() else None)
+            cle = f"{taux:.2f}" if taux is not None else "inconnu"
             if cpt.startswith("44571"):
                 collectee += c - d
+                e = detail.setdefault(cle, {"collectee": Decimal("0.00"),
+                                            "deductible_abs": Decimal("0.00")})
+                e["collectee"] += c - d
             elif cpt.startswith("44562"):
                 ded_immo += d - c
             elif cpt.startswith("44566"):
                 ded_abs += d - c
+                e = detail.setdefault(cle, {"collectee": Decimal("0.00"),
+                                            "deductible_abs": Decimal("0.00")})
+                e["deductible_abs"] += d - c
             elif cpt.startswith("70") or cpt.startswith("60"):
                 base_ht += abs(c - d)
 
@@ -131,6 +147,20 @@ class MoteurTVACA3:
         ded_immo = ded_immo.quantize(QUANT_CENT)
         ded_abs = ded_abs.quantize(QUANT_CENT)
         base_ht = base_ht.quantize(QUANT_CENT)
+
+        detail_par_taux = []
+        for cle in sorted(detail, key=lambda k: (k == "inconnu", k)):
+            coll = detail[cle]["collectee"].quantize(QUANT_CENT)
+            ded = detail[cle]["deductible_abs"].quantize(QUANT_CENT)
+            taux_dec = Decimal(cle) if cle != "inconnu" else None
+            base = ((coll * Decimal("100") / taux_dec).quantize(QUANT_CENT)
+                    if taux_dec else None)
+            detail_par_taux.append({
+                "taux": cle,
+                "base_ht_collectee": f"{base:.2f}" if base is not None else None,
+                "tva_collectee": f"{coll:.2f}",
+                "tva_deductible_abs": f"{ded:.2f}",
+            })
 
         solde = (collectee - ded_immo - ded_abs).quantize(QUANT_CENT)
         a_payer = solde if solde > 0 else Decimal("0.00")
@@ -149,6 +179,9 @@ class MoteurTVACA3:
             credit_tva=credit,
             base_ht_estimee=base_ht,
             nb_ecritures_validees=len(ecritures_ids),
+            detail_par_taux=tuple(detail_par_taux),
+            soldes_comptes_tva=tuple(sorted(
+                (c, s.quantize(QUANT_CENT)) for c, s in soldes.items() if s != 0)),
         )
 
     def generer_od_liquidation(
@@ -182,33 +215,17 @@ class MoteurTVACA3:
             )
 
         lignes: list[LigneEcritureInput] = []
-        if ca3.tva_collectee > 0:
-            lignes.append(
-                LigneEcritureInput(
-                    compte_pcg="445710",
-                    debit=ca3.tva_collectee,
-                    credit=Decimal("0.00"),
-                    libelle_ligne=f"Soldage TVA collectée {periode}",
-                )
-            )
-        if ca3.tva_deductible_immo > 0:
-            lignes.append(
-                LigneEcritureInput(
-                    compte_pcg="445620",
-                    debit=Decimal("0.00"),
-                    credit=ca3.tva_deductible_immo,
-                    libelle_ligne=f"Soldage TVA déductible immo {periode}",
-                )
-            )
-        if ca3.tva_deductible_abs > 0:
-            lignes.append(
-                LigneEcritureInput(
-                    compte_pcg="445660",
-                    debit=Decimal("0.00"),
-                    credit=ca3.tva_deductible_abs,
-                    libelle_ligne=f"Soldage TVA déductible ABS {periode}",
-                )
-            )
+        # Solde = credit - debit. Collectee > 0 : debit pour solder.
+        # Deductible < 0 : credit pour solder. Gere les sous-comptes par taux.
+        for compte, solde_cpt in ca3.soldes_comptes_tva:
+            if solde_cpt > 0:
+                lignes.append(LigneEcritureInput(
+                    compte_pcg=compte, debit=solde_cpt, credit=Decimal("0.00"),
+                    libelle_ligne=f"Soldage TVA {compte} {periode}"))
+            elif solde_cpt < 0:
+                lignes.append(LigneEcritureInput(
+                    compte_pcg=compte, debit=Decimal("0.00"), credit=-solde_cpt,
+                    libelle_ligne=f"Soldage TVA {compte} {periode}"))
 
         if ca3.tva_nette_a_payer > 0:
             lignes.append(
@@ -257,6 +274,8 @@ class MoteurTVACA3:
             base_ht_estimee=ca3.base_ht_estimee,
             nb_ecritures_validees=ca3.nb_ecritures_validees,
             ecriture_liquidation_id=ecriture_id,
+            detail_par_taux=ca3.detail_par_taux,
+            soldes_comptes_tva=ca3.soldes_comptes_tva,
         )
 
         self.conn.execute(
