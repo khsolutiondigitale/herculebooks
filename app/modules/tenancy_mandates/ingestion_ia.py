@@ -72,8 +72,26 @@ class ExtracteurHeuristiqueIA:
             type_doc = "INCONNU"
             journal = "OD"
 
-        siret_match = re.search(r"\b(\d{3}[ ]?\d{3}[ ]?\d{3}[ ]?\d{5})\b", texte)
-        siret = siret_match.group(1).replace(" ", "") if siret_match else None
+        siret = None
+        for candidat in re.findall(r"\b(\d{3}[ ]?\d{3}[ ]?\d{3}[ ]?\d{5})\b", texte):
+            chiffres = candidat.replace(" ", "")
+            total = 0
+            for i, c in enumerate(reversed(chiffres)):
+                d = int(c)
+                if i % 2 == 1:
+                    d = d * 2 - 9 if d * 2 > 9 else d * 2
+                total += d
+            if total % 10 == 0:
+                siret = chiffres
+                break
+        siren_match = re.search(
+            r"(?<![A-Z0-9])FR[ ]?\d{2}[ ]?(\d{3}[ ]?\d{3}[ ]?\d{3})(?!\d)", texte
+        )
+        siren = (
+            siren_match.group(1).replace(" ", "")
+            if siren_match
+            else (siret[:9] if siret else None)
+        )
 
         date_doc = self._extraire_date(texte) or date.today().isoformat()
 
@@ -101,6 +119,14 @@ class ExtracteurHeuristiqueIA:
             ht = (ttc / Decimal("1.20")).quantize(QUANT_CENT)
             tva = (ttc - ht).quantize(QUANT_CENT)
 
+        # Coherence comptable : HT + TVA doit egaler TTC.
+        montants_incoherents = False
+        if ttc is not None and ttc > 0 and ht is not None and tva is not None:
+            if ht < 0 or tva < 0 or tva >= ttc or abs(ht + tva - ttc) > Decimal("0.02"):
+                montants_incoherents = True
+                ht = (ttc / Decimal("1.20")).quantize(QUANT_CENT)
+                tva = (ttc - ht).quantize(QUANT_CENT)
+
         # Comptes PCG suggérés
         if "CARBURANT" in upper or "ESSENCE" in upper or "GAZOLE" in upper:
             compte_charge = "606120"
@@ -119,8 +145,10 @@ class ExtracteurHeuristiqueIA:
             score += Decimal("0.15")
         if ttc is not None and ttc > 0:
             score += Decimal("0.15")
-        if siret is not None:
+        if siret is not None or siren is not None:
             score += Decimal("0.10")
+        if montants_incoherents:
+            score -= Decimal("0.10")
         if mime_type in {"application/pdf", "image/jpeg", "image/png", "image/webp"}:
             score += Decimal("0.05")
         confiance = min(score, Decimal("0.990")).quantize(Decimal("0.001"))
@@ -130,6 +158,8 @@ class ExtracteurHeuristiqueIA:
             "journal_suggere": journal,
             "fournisseur_nom": self._extraire_fournisseur(texte) or nom_fichier,
             "fournisseur_siret": siret,
+            "fournisseur_siren": siren,
+            "montants_incoherents": montants_incoherents,
             "date_document": date_doc,
             "montant_ht": f"{ht:.2f}" if ht is not None else None,
             "montant_tva": f"{tva:.2f}" if tva is not None else None,

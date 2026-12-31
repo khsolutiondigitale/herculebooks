@@ -62,14 +62,14 @@ def _extraire(texte: str) -> dict:
 
 def test_montants_format_francais():
     r = _extraire(
-        "FACTURE\nSIRET 123 456 789 00012\nDate : 31/12/2026\n"
+        "FACTURE\nSIRET 732 829 320 00074\nDate : 31/12/2026\n"
         "Total HT : 1 028,80\nTVA (20 %) : 205,76\nTotal TTC : 1 234,56 EUR"
     )
     assert r["montant_ht"] == "1028.80"
     assert r["montant_tva"] == "205.76"
     assert r["montant_ttc"] == "1234.56"
     assert r["date_document"] == "2026-12-31"
-    assert r["fournisseur_siret"] == "12345678900012"
+    assert r["fournisseur_siret"] == "73282932000074"
 
 def test_date_en_lettres():
     r = _extraire("FACTURE du 12 janvier 2026\nTOTAL TTC 120,00")
@@ -103,3 +103,19 @@ def test_facture_reelle_tableau_tva():
     assert r["montant_tva"] == "63.22"
     assert r["date_document"] == "2026-12-23"
     assert r["compte_charge_pcg"] == "607000"
+
+def test_tableau_tva_aplati_coherence():
+    r = _extraire(
+        "SARL AUTOMOTIVE GLASS NORD\nFACTURE 989613 23/12/2026\n"
+        "N TVA IntraComm FR32804096865\n"
+        "MONTANT TVA 1 316,12 20,00 63,22\nTOTAL TTC 379,34"
+    )
+    assert r["montant_ht"] == "316.12"
+    assert r["montant_tva"] == "63.22"
+    assert r["montants_incoherents"] is True
+    assert r["fournisseur_siren"] == "804096865"
+
+def test_faux_siret_telephones_rejete():
+    r = _extraire("FACTURE\nTel 179 802 009 40556\nTOTAL TTC 120,00")
+    assert r["fournisseur_siret"] is None
+
