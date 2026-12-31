@@ -2,7 +2,15 @@ from decimal import Decimal
 import random
 from uuid import uuid4
 
-from app.api.main import _journal_audit, _service
+import psycopg
+
+from app.api import main as api_main
+from app.api.main import app
+
+_conn = psycopg.connect(api_main._database_url, autocommit=True)
+_pile_test = api_main._construire_pile(_conn)
+_service = _pile_test.service
+_journal_audit = api_main.PostgresAuditJournal(conn=_conn, table_name='journal_audit')
 from app.modules.tenancy_mandates.siret_pricing import RegimeTva, StatutTarification
 
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from typing import Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -60,6 +62,7 @@ from app.modules.tenancy_mandates.siret_pricing import RegimeTva
 from app.modules.tenancy_mandates.subscription_webhooks import (
     GestionnaireWebhooksAbonnement,
 )
+from app.db.session import pooled_admin_transaction, pooled_tenant_transaction
 from app.security import EnvironmentMode
 
 
@@ -208,55 +211,89 @@ _webhook_tolerance_secondes = int(os.environ.get("WEBHOOK_MAX_AGE_SECONDS", "300
 _client_entreprises = ClientRechercheEntreprises(timeout_secondes=3.0)
 _static_index = Path(__file__).resolve().parents[1] / "static" / "index.html"
 
-_conn = psycopg.connect(_database_url, autocommit=True)
-_repository = PostgresMandateRepository(conn=_conn)
-_audit = _AuditMemoire()
-_journal_audit = PostgresAuditJournal(conn=_conn, table_name="journal_audit")
-_pg_audit = MandateAuditRecorder(journal=_journal_audit)
+
+
 _audit_logger = _construire_audit_logger(env_mode=_env_mode, database_url=_database_url)
-_profil_tarifaire_store = PostgresProfilTarifaireStore(conn=_conn, delai_grace_jours=7)
 
-_service = TenancyMandateService(
-    audit=_audit,
-    repository=_repository,
-    postgres_audit=_pg_audit,
-    profil_tarifaire_store=_profil_tarifaire_store,
-)
 
-_moteur_facturation = MoteurFacturationAbonnement(
-    conn=_conn,
-    profil_store=_profil_tarifaire_store,
-    postgres_audit=_pg_audit,
-)
+@dataclass
+class PileTenant:
+    """Objets metier lies a UNE connexion, pour UNE requete."""
 
-_gestionnaire_webhooks = GestionnaireWebhooksAbonnement(
-    conn=_conn,
-    service=_service,
-    postgres_audit=_pg_audit,
-)
+    conn: Any
+    repository: PostgresMandateRepository
+    profil_store: PostgresProfilTarifaireStore
+    service: TenancyMandateService
+    moteur_facturation: MoteurFacturationAbonnement
+    moteur_compta: MoteurEcrituresComptables
+    gestionnaire_webhooks: GestionnaireWebhooksAbonnement
+    garde: GardeAccesTenant
 
-_moteur_compta = MoteurEcrituresComptables(
-    conn=_conn,
-    service=_service,
-    postgres_audit=_pg_audit,
-)
+def _construire_pile(conn: Any) -> PileTenant:
+    """Reconstruit la pile metier sur la connexion fournie.
 
-_garde = GardeAccesTenant(service=_service)
+    Ces objets sont des wrappers sans etat : les recreer par requete
+    coute quasiment rien et garantit qu'aucune requete ne partage
+    la connexion d'une autre.
+    """
+    repository = PostgresMandateRepository(conn=conn)
+    journal = PostgresAuditJournal(conn=conn, table_name="journal_audit")
+    pg_audit = MandateAuditRecorder(journal=journal)
+    profil_store = PostgresProfilTarifaireStore(conn=conn, delai_grace_jours=7)
+    service = TenancyMandateService(
+        audit=_AuditMemoire(),
+        repository=repository,
+        postgres_audit=pg_audit,
+        profil_tarifaire_store=profil_store,
+    )
+    return PileTenant(
+        conn=conn,
+        repository=repository,
+        profil_store=profil_store,
+        service=service,
+        moteur_facturation=MoteurFacturationAbonnement(
+            conn=conn,
+            profil_store=profil_store,
+            postgres_audit=pg_audit,
+        ),
+        moteur_compta=MoteurEcrituresComptables(
+            conn=conn,
+            service=service,
+            postgres_audit=pg_audit,
+        ),
+        gestionnaire_webhooks=GestionnaireWebhooksAbonnement(
+            conn=conn,
+            service=service,
+            postgres_audit=pg_audit,
+        ),
+        garde=GardeAccesTenant(service=service),
+    )
+
+@contextmanager
+def _transaction_tenant(organization_id: UUID) -> Iterator[PileTenant]:
+    """Ouvre une transaction cloisonnee RLS et fournit la pile liee."""
+    with pooled_tenant_transaction(organization_id) as conn:
+        yield _construire_pile(conn)
+
 _audit_acteur = uuid4()
-_org_demo, _cabinet_demo, _mandat_demo = _initialiser_demo(_conn, _service, _audit_acteur)
+with pooled_admin_transaction() as _conn_demo:
+    _pile_demo = _construire_pile(_conn_demo)
+    _org_demo, _cabinet_demo, _mandat_demo = _initialiser_demo(
+        _conn_demo, _pile_demo.service, _audit_acteur
+    )
+
+def _organisation_existe(organization_id: UUID) -> bool:
+    with pooled_tenant_transaction(organization_id) as conn:
+        repository = PostgresMandateRepository(conn=conn)
+        return repository.get_organisation(organization_id) is not None
+
 
 app = FastAPI(title="HERCULbooks - API")
 app.include_router(
     build_engines_router(
-        conn_provider=lambda: _conn,
-        ledger_provider=lambda conn: _moteur_compta
-        if conn is _conn
-        else MoteurEcrituresComptables(
-            conn=conn,
-            service=_service,
-            postgres_audit=_pg_audit,
-        ),
-        org_exists_provider=lambda org_id: _service.repository.get_organisation(org_id) is not None,
+        tenant_conn_provider=lambda org_id: pooled_tenant_transaction(org_id),
+        ledger_provider=lambda conn: _construire_pile(conn).moteur_compta,
+        org_exists_provider=_organisation_existe,
         env_mode=_env_mode,
         jwt_secret=_jwt_secret,
         audit_logger=_audit_logger,
@@ -286,6 +323,7 @@ def _verifier_acteur_et_org(
     x_organization_id: str | None,
     x_cabinet_id: str | None = None,
     exiger_ecriture: bool = False,
+    service: Any = None,
 ) -> UUID:
     if not x_actor_id:
         raise HTTPException(status_code=401, detail="X-Actor-Id requis.")
@@ -305,7 +343,7 @@ def _verifier_acteur_et_org(
     if x_cabinet_id:
         try:
             cabinet_id = UUID(x_cabinet_id)
-            _service.verifier_mandat_cabinet(
+            service.verifier_mandat_cabinet(
                 organization_id=organization_id,
                 cabinet_id=cabinet_id,
                 exiger_ecriture=exiger_ecriture,
@@ -393,12 +431,13 @@ def get_dossier(
     x_cabinet_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    res = lire_dossier_organisation(
-        garde=_garde,
-        headers=_headers(x_actor_id, x_cabinet_id, x_organization_id),
-        organization_id=organization_id,
-    )
-    return JSONResponse(status_code=res.status_code, content=res.payload)
+    with _transaction_tenant(organization_id) as pile:
+        res = lire_dossier_organisation(
+            garde=pile.garde,
+            headers=_headers(x_actor_id, x_cabinet_id, x_organization_id),
+            organization_id=organization_id,
+        )
+        return JSONResponse(status_code=res.status_code, content=res.payload)
 
 
 @app.post("/organisations/{organization_id}/dossier")
@@ -408,12 +447,13 @@ def post_dossier(
     x_cabinet_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    res = ecrire_dossier_organisation(
-        garde=_garde,
-        headers=_headers(x_actor_id, x_cabinet_id, x_organization_id),
-        organization_id=organization_id,
-    )
-    return JSONResponse(status_code=res.status_code, content=res.payload)
+    with _transaction_tenant(organization_id) as pile:
+        res = ecrire_dossier_organisation(
+            garde=pile.garde,
+            headers=_headers(x_actor_id, x_cabinet_id, x_organization_id),
+            organization_id=organization_id,
+        )
+        return JSONResponse(status_code=res.status_code, content=res.payload)
 
 
 @app.get("/organisations/{organization_id}/profil-tarifaire")
@@ -429,32 +469,33 @@ def get_profil_tarifaire(
         if header_org_id != organization_id:
             raise HTTPException(status_code=403, detail="X-Organization-Id discordant.")
 
-    etat = _profil_tarifaire_store.charger(organization_id)
-    if etat is None:
-        raise HTTPException(status_code=404, detail="Profil tarifaire introuvable.")
+    with _transaction_tenant(organization_id) as pile:
+        etat = pile.profil_store.charger(organization_id)
+        if etat is None:
+            raise HTTPException(status_code=404, detail="Profil tarifaire introuvable.")
 
-    res = etat.resultat
-    return JSONResponse(
-        status_code=200,
-        content={
-            "organization_id": str(organization_id),
-            "siret": res.siret,
-            "siren": res.siren,
-            "palier": res.palier_libelle,
-            "statut_tarif": res.statut_tarif.value,
-            "tarif_mensuel_ht": str(res.tarif_mensuel_ht),
-            "tarif_annuel_ht": str(res.tarif_annuel_ht),
-            "tva_applicable": res.tva_applicable,
-            "champs_manquants": list(res.champs_manquants),
-            "alertes_coherence": list(res.alertes_coherence),
-            "date_expiration_grace": (
-                etat.date_expiration_grace.isoformat()
-                if etat.date_expiration_grace is not None
-                else None
-            ),
-            "grace_expiree": etat.est_expire(),
-        },
-    )
+        res = etat.resultat
+        return JSONResponse(
+            status_code=200,
+            content={
+                "organization_id": str(organization_id),
+                "siret": res.siret,
+                "siren": res.siren,
+                "palier": res.palier_libelle,
+                "statut_tarif": res.statut_tarif.value,
+                "tarif_mensuel_ht": str(res.tarif_mensuel_ht),
+                "tarif_annuel_ht": str(res.tarif_annuel_ht),
+                "tva_applicable": res.tva_applicable,
+                "champs_manquants": list(res.champs_manquants),
+                "alertes_coherence": list(res.alertes_coherence),
+                "date_expiration_grace": (
+                    etat.date_expiration_grace.isoformat()
+                    if etat.date_expiration_grace is not None
+                    else None
+                ),
+                "grace_expiree": etat.est_expire(),
+            },
+        )
 
 
 @app.patch("/organisations/{organization_id}/profil-tarifaire")
@@ -465,51 +506,53 @@ def patch_profil_tarifaire(
     x_cabinet_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    acteur_id = _verifier_acteur_et_org(
-        organization_id=organization_id,
-        x_actor_id=x_actor_id,
-        x_organization_id=x_organization_id,
-        x_cabinet_id=x_cabinet_id,
-        exiger_ecriture=True,
-    )
-
-    try:
-        resultat = _service.completer_profil_tarifaire(
+    with _transaction_tenant(organization_id) as pile:
+        acteur_id = _verifier_acteur_et_org(
+        service=pile.service,
             organization_id=organization_id,
-            acteur_id=acteur_id,
-            ca_annuel_ht=payload.ca_annuel_ht,
-            nb_salaries=payload.nb_salaries,
-            regime_tva=payload.regime_tva,
-            forme_juridique=payload.forme_juridique,
-            est_entite_liee_groupe=payload.est_entite_liee_groupe,
+            x_actor_id=x_actor_id,
+            x_organization_id=x_organization_id,
+            x_cabinet_id=x_cabinet_id,
+            exiger_ecriture=True,
         )
-    except IsolationViolationError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    etat = _profil_tarifaire_store.charger(organization_id)
-    return JSONResponse(
-        status_code=200,
-        content={
-            "organization_id": str(organization_id),
-            "siret": resultat.siret,
-            "siren": resultat.siren,
-            "palier": resultat.palier_libelle,
-            "statut_tarif": resultat.statut_tarif.value,
-            "tarif_mensuel_ht": str(resultat.tarif_mensuel_ht),
-            "tarif_annuel_ht": str(resultat.tarif_annuel_ht),
-            "tva_applicable": resultat.tva_applicable,
-            "champs_manquants": list(resultat.champs_manquants),
-            "alertes_coherence": list(resultat.alertes_coherence),
-            "date_expiration_grace": (
-                etat.date_expiration_grace.isoformat()
-                if etat is not None and etat.date_expiration_grace is not None
-                else None
-            ),
-            "grace_expiree": etat.est_expire() if etat is not None else False,
-        },
-    )
+        try:
+            resultat = pile.service.completer_profil_tarifaire(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                ca_annuel_ht=payload.ca_annuel_ht,
+                nb_salaries=payload.nb_salaries,
+                regime_tva=payload.regime_tva,
+                forme_juridique=payload.forme_juridique,
+                est_entite_liee_groupe=payload.est_entite_liee_groupe,
+            )
+        except IsolationViolationError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        etat = pile.profil_store.charger(organization_id)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "organization_id": str(organization_id),
+                "siret": resultat.siret,
+                "siren": resultat.siren,
+                "palier": resultat.palier_libelle,
+                "statut_tarif": resultat.statut_tarif.value,
+                "tarif_mensuel_ht": str(resultat.tarif_mensuel_ht),
+                "tarif_annuel_ht": str(resultat.tarif_annuel_ht),
+                "tva_applicable": resultat.tva_applicable,
+                "champs_manquants": list(resultat.champs_manquants),
+                "alertes_coherence": list(resultat.alertes_coherence),
+                "date_expiration_grace": (
+                    etat.date_expiration_grace.isoformat()
+                    if etat is not None and etat.date_expiration_grace is not None
+                    else None
+                ),
+                "grace_expiree": etat.est_expire() if etat is not None else False,
+            },
+        )
 
 
 @app.post("/organisations/{organization_id}/factures/{periode}/emettre")
@@ -519,22 +562,24 @@ def post_emettre_facture(
     x_actor_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    acteur_id = _verifier_acteur_et_org(
-        organization_id=organization_id,
-        x_actor_id=x_actor_id,
-        x_organization_id=x_organization_id,
-    )
-
-    try:
-        facture = _moteur_facturation.emettre_facture_mensuelle(
+    with _transaction_tenant(organization_id) as pile:
+        acteur_id = _verifier_acteur_et_org(
+        service=pile.service,
             organization_id=organization_id,
-            acteur_id=acteur_id,
-            periode=periode,
+            x_actor_id=x_actor_id,
+            x_organization_id=x_organization_id,
         )
-    except FacturationBloqueeError as exc:
-        raise HTTPException(status_code=423, detail=str(exc)) from exc
 
-    return JSONResponse(status_code=201, content=facture.to_dict())
+        try:
+            facture = pile.moteur_facturation.emettre_facture_mensuelle(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                periode=periode,
+            )
+        except FacturationBloqueeError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+
+        return JSONResponse(status_code=201, content=facture.to_dict())
 
 
 def _verifier_org_header(organization_id: UUID, x_organization_id: str | None) -> None:
@@ -553,13 +598,14 @@ def _verifier_org_header(organization_id: UUID, x_organization_id: str | None) -
 @app.get("/organisations/{organization_id}/factures/{periode}")
 def get_facture(organization_id: UUID, periode: str, x_organization_id: str | None = Header(default=None)) -> JSONResponse:
     _verifier_org_header(organization_id, x_organization_id)
-    facture = _moteur_facturation.recuperer_facture(
-        organization_id=organization_id,
-        periode=periode,
-    )
-    if facture is None:
-        raise HTTPException(status_code=404, detail="Facture introuvable.")
-    return JSONResponse(status_code=200, content=facture.to_dict())
+    with _transaction_tenant(organization_id) as pile:
+        facture = pile.moteur_facturation.recuperer_facture(
+            organization_id=organization_id,
+            periode=periode,
+        )
+        if facture is None:
+            raise HTTPException(status_code=404, detail="Facture introuvable.")
+        return JSONResponse(status_code=200, content=facture.to_dict())
 
 
 @app.get("/organisations/{organization_id}/ecritures")
@@ -571,26 +617,27 @@ def get_lister_ecritures(
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
     _verifier_org_header(organization_id, x_organization_id)
-    org = _service.repository.get_organisation(organization_id)
-    if org is None:
-        raise HTTPException(status_code=404, detail="Organisation introuvable.")
+    with _transaction_tenant(organization_id) as pile:
+        org = pile.repository.get_organisation(organization_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="Organisation introuvable.")
 
-    _valider_periode(periode)
+        _valider_periode(periode)
 
-    if journal_code is not None and journal_code.strip().upper() not in JOURNAUX_AUTORISES:
-        raise HTTPException(status_code=400, detail="Journal invalide.")
+        if journal_code is not None and journal_code.strip().upper() not in JOURNAUX_AUTORISES:
+            raise HTTPException(status_code=400, detail="Journal invalide.")
 
-    if statut is not None and statut.strip().upper() not in STATUTS_AUTORISES:
-        raise HTTPException(status_code=400, detail="Statut invalide.")
+        if statut is not None and statut.strip().upper() not in STATUTS_AUTORISES:
+            raise HTTPException(status_code=400, detail="Statut invalide.")
 
-    items = lister_ecritures(
-        conn=_conn,
-        organization_id=organization_id,
-        periode=periode,
-        journal_code=journal_code,
-        statut=statut,
-    )
-    return JSONResponse(status_code=200, content={"items": items, "count": len(items)})
+        items = lister_ecritures(
+            conn=pile.conn,
+            organization_id=organization_id,
+            periode=periode,
+            journal_code=journal_code,
+            statut=statut,
+        )
+        return JSONResponse(status_code=200, content={"items": items, "count": len(items)})
 
 
 @app.post("/organisations/{organization_id}/ecritures")
@@ -601,43 +648,45 @@ def post_creer_ecriture(
     x_cabinet_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    acteur_id = _verifier_acteur_et_org(
-        organization_id=organization_id,
-        x_actor_id=x_actor_id,
-        x_organization_id=x_organization_id,
-        x_cabinet_id=x_cabinet_id,
-        exiger_ecriture=True,
-    )
-
-    lignes = [
-        LigneEcritureInput(
-            compte_pcg=ligne.compte_pcg,
-            debit=ligne.debit,
-            credit=ligne.credit,
-            libelle_ligne=ligne.libelle_ligne,
-        )
-        for ligne in payload.lignes
-    ]
-
-    try:
-        ecriture = _moteur_compta.creer_ecriture(
+    with _transaction_tenant(organization_id) as pile:
+        acteur_id = _verifier_acteur_et_org(
+        service=pile.service,
             organization_id=organization_id,
-            acteur_id=acteur_id,
-            journal_code=payload.journal_code,
-            periode=payload.periode,
-            date_ecriture=payload.date_ecriture,
-            libelle=payload.libelle,
-            lignes=lignes,
-            piece_ref=payload.piece_ref,
+            x_actor_id=x_actor_id,
+            x_organization_id=x_organization_id,
+            x_cabinet_id=x_cabinet_id,
+            exiger_ecriture=True,
         )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except EcritureBloqueeError as exc:
-        raise HTTPException(status_code=423, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    return JSONResponse(status_code=201, content=ecriture.to_dict())
+        lignes = [
+            LigneEcritureInput(
+                compte_pcg=ligne.compte_pcg,
+                debit=ligne.debit,
+                credit=ligne.credit,
+                libelle_ligne=ligne.libelle_ligne,
+            )
+            for ligne in payload.lignes
+        ]
+
+        try:
+            ecriture = pile.moteur_compta.creer_ecriture(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                journal_code=payload.journal_code,
+                periode=payload.periode,
+                date_ecriture=payload.date_ecriture,
+                libelle=payload.libelle,
+                lignes=lignes,
+                piece_ref=payload.piece_ref,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except EcritureBloqueeError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return JSONResponse(status_code=201, content=ecriture.to_dict())
 
 
 @app.post("/organisations/{organization_id}/ecritures/{ecriture_id}/valider")
@@ -648,26 +697,28 @@ def post_valider_ecriture(
     x_cabinet_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    acteur_id = _verifier_acteur_et_org(
-        organization_id=organization_id,
-        x_actor_id=x_actor_id,
-        x_organization_id=x_organization_id,
-        x_cabinet_id=x_cabinet_id,
-        exiger_ecriture=True,
-    )
-
-    try:
-        ecriture = _moteur_compta.valider_ecriture(
+    with _transaction_tenant(organization_id) as pile:
+        acteur_id = _verifier_acteur_et_org(
+        service=pile.service,
             organization_id=organization_id,
-            ecriture_id=ecriture_id,
-            acteur_id=acteur_id,
+            x_actor_id=x_actor_id,
+            x_organization_id=x_organization_id,
+            x_cabinet_id=x_cabinet_id,
+            exiger_ecriture=True,
         )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except EcritureBloqueeError as exc:
-        raise HTTPException(status_code=423, detail=str(exc)) from exc
 
-    return JSONResponse(status_code=200, content=ecriture.to_dict())
+        try:
+            ecriture = pile.moteur_compta.valider_ecriture(
+                organization_id=organization_id,
+                ecriture_id=ecriture_id,
+                acteur_id=acteur_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except EcritureBloqueeError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+
+        return JSONResponse(status_code=200, content=ecriture.to_dict())
 
 
 @app.get("/organisations/{organization_id}/periodes/{periode}")
@@ -678,14 +729,15 @@ def get_statut_periode(
 ) -> JSONResponse:
     _verifier_org_header(organization_id, x_organization_id)
     _valider_periode(periode)
-    try:
-        etat = _moteur_compta.statut_periode(
-            organization_id=organization_id,
-            periode=periode,
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return JSONResponse(status_code=200, content=etat)
+    with _transaction_tenant(organization_id) as pile:
+        try:
+            etat = pile.moteur_compta.statut_periode(
+                organization_id=organization_id,
+                periode=periode,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return JSONResponse(status_code=200, content=etat)
 
 
 @app.post("/organisations/{organization_id}/periodes/{periode}/cloturer")
@@ -696,27 +748,29 @@ def post_cloturer_periode(
     x_cabinet_id: str | None = Header(default=None),
     x_organization_id: str | None = Header(default=None),
 ) -> JSONResponse:
-    acteur_id = _verifier_acteur_et_org(
-        organization_id=organization_id,
-        x_actor_id=x_actor_id,
-        x_organization_id=x_organization_id,
-        x_cabinet_id=x_cabinet_id,
-        exiger_ecriture=True,
-    )
-    _valider_periode(periode)
-
-    try:
-        etat = _moteur_compta.cloturer_periode(
+    with _transaction_tenant(organization_id) as pile:
+        acteur_id = _verifier_acteur_et_org(
+        service=pile.service,
             organization_id=organization_id,
-            periode=periode,
-            acteur_id=acteur_id,
+            x_actor_id=x_actor_id,
+            x_organization_id=x_organization_id,
+            x_cabinet_id=x_cabinet_id,
+            exiger_ecriture=True,
         )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except EcritureBloqueeError as exc:
-        raise HTTPException(status_code=423, detail=str(exc)) from exc
+        _valider_periode(periode)
 
-    return JSONResponse(status_code=200, content=etat)
+        try:
+            etat = pile.moteur_compta.cloturer_periode(
+                organization_id=organization_id,
+                periode=periode,
+                acteur_id=acteur_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except EcritureBloqueeError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+
+        return JSONResponse(status_code=200, content=etat)
 
 
 @app.get("/organisations/{organization_id}/balance")
@@ -728,30 +782,31 @@ def get_balance_generale(
     x_organization_id: str | None = Header(default=None),
 ) -> Response:
     _verifier_org_header(organization_id, x_organization_id)
-    org = _service.repository.get_organisation(organization_id)
-    if org is None:
-        raise HTTPException(status_code=404, detail="Organisation introuvable.")
-    _valider_periode(periode)
-    fmt = _valider_format_export(format)
+    with _transaction_tenant(organization_id) as pile:
+        org = pile.repository.get_organisation(organization_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="Organisation introuvable.")
+        _valider_periode(periode)
+        fmt = _valider_format_export(format)
 
-    payload = calculer_balance_generale(
-        conn=_conn,
-        organization_id=organization_id,
-        periode=periode,
-        inclure_brouillard=inclure_brouillard,
-    )
-    if fmt == "csv":
-        suffix = periode if periode else "ALL"
-        filename = f"BALANCE_{str(organization_id)[:8]}_{suffix}.csv"
-        return Response(
-            content=formater_balance_csv(payload).encode("utf-8"),
-            media_type="text/csv; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "X-Balance-Equilibre": "true" if payload["equilibre"] else "false",
-            },
+        payload = calculer_balance_generale(
+            conn=pile.conn,
+            organization_id=organization_id,
+            periode=periode,
+            inclure_brouillard=inclure_brouillard,
         )
-    return JSONResponse(status_code=200, content=payload)
+        if fmt == "csv":
+            suffix = periode if periode else "ALL"
+            filename = f"BALANCE_{str(organization_id)[:8]}_{suffix}.csv"
+            return Response(
+                content=formater_balance_csv(payload).encode("utf-8"),
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "X-Balance-Equilibre": "true" if payload["equilibre"] else "false",
+                },
+            )
+        return JSONResponse(status_code=200, content=payload)
 
 
 @app.get("/organisations/{organization_id}/grand-livre")
@@ -765,35 +820,36 @@ def get_grand_livre(
     x_organization_id: str | None = Header(default=None),
 ) -> Response:
     _verifier_org_header(organization_id, x_organization_id)
-    org = _service.repository.get_organisation(organization_id)
-    if org is None:
-        raise HTTPException(status_code=404, detail="Organisation introuvable.")
-    _valider_periode(periode)
-    if journal_code is not None and journal_code.strip().upper() not in JOURNAUX_AUTORISES:
-        raise HTTPException(status_code=400, detail="Journal invalide.")
-    fmt = _valider_format_export(format)
+    with _transaction_tenant(organization_id) as pile:
+        org = pile.repository.get_organisation(organization_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="Organisation introuvable.")
+        _valider_periode(periode)
+        if journal_code is not None and journal_code.strip().upper() not in JOURNAUX_AUTORISES:
+            raise HTTPException(status_code=400, detail="Journal invalide.")
+        fmt = _valider_format_export(format)
 
-    payload = calculer_grand_livre(
-        conn=_conn,
-        organization_id=organization_id,
-        periode=periode,
-        compte_pcg=compte_pcg,
-        journal_code=journal_code,
-        inclure_brouillard=inclure_brouillard,
-    )
-    if fmt == "csv":
-        suffix = periode if periode else "ALL"
-        cpt_suffix = f"_{compte_pcg.strip()}" if compte_pcg else ""
-        j_suffix = f"_{journal_code.strip().upper()}" if journal_code else ""
-        filename = f"GRAND_LIVRE_{str(organization_id)[:8]}_{suffix}{cpt_suffix}{j_suffix}.csv"
-        return Response(
-            content=formater_grand_livre_csv(payload).encode("utf-8"),
-            media_type="text/csv; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-            },
+        payload = calculer_grand_livre(
+            conn=pile.conn,
+            organization_id=organization_id,
+            periode=periode,
+            compte_pcg=compte_pcg,
+            journal_code=journal_code,
+            inclure_brouillard=inclure_brouillard,
         )
-    return JSONResponse(status_code=200, content=payload)
+        if fmt == "csv":
+            suffix = periode if periode else "ALL"
+            cpt_suffix = f"_{compte_pcg.strip()}" if compte_pcg else ""
+            j_suffix = f"_{journal_code.strip().upper()}" if journal_code else ""
+            filename = f"GRAND_LIVRE_{str(organization_id)[:8]}_{suffix}{cpt_suffix}{j_suffix}.csv"
+            return Response(
+                content=formater_grand_livre_csv(payload).encode("utf-8"),
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                },
+            )
+        return JSONResponse(status_code=200, content=payload)
 
 
 @app.get("/organisations/{organization_id}/synthese")
@@ -805,29 +861,30 @@ def get_synthese_etats_financiers(
     x_organization_id: str | None = Header(default=None),
 ) -> Response:
     _verifier_org_header(organization_id, x_organization_id)
-    org = _service.repository.get_organisation(organization_id)
-    if org is None:
-        raise HTTPException(status_code=404, detail="Organisation introuvable.")
-    _valider_periode(periode)
-    fmt = _valider_format_export(format)
+    with _transaction_tenant(organization_id) as pile:
+        org = pile.repository.get_organisation(organization_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="Organisation introuvable.")
+        _valider_periode(periode)
+        fmt = _valider_format_export(format)
 
-    payload = calculer_synthese_etats_financiers(
-        conn=_conn,
-        organization_id=organization_id,
-        periode=periode,
-        inclure_brouillard=inclure_brouillard,
-    )
-    if fmt == "csv":
-        suffix = periode if periode else "ALL"
-        filename = f"SYNTHESE_{str(organization_id)[:8]}_{suffix}.csv"
-        return Response(
-            content=formater_synthese_csv(payload).encode("utf-8"),
-            media_type="text/csv; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-            },
+        payload = calculer_synthese_etats_financiers(
+            conn=pile.conn,
+            organization_id=organization_id,
+            periode=periode,
+            inclure_brouillard=inclure_brouillard,
         )
-    return JSONResponse(status_code=200, content=payload)
+        if fmt == "csv":
+            suffix = periode if periode else "ALL"
+            filename = f"SYNTHESE_{str(organization_id)[:8]}_{suffix}.csv"
+            return Response(
+                content=formater_synthese_csv(payload).encode("utf-8"),
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                },
+            )
+        return JSONResponse(status_code=200, content=payload)
 
 
 @app.get("/organisations/{organization_id}/fec")
@@ -837,31 +894,32 @@ def get_export_fec(
     x_organization_id: str | None = Header(default=None),
 ) -> Response:
     _verifier_org_header(organization_id, x_organization_id)
-    org = _service.repository.get_organisation(organization_id)
-    if org is None:
-        raise HTTPException(status_code=404, detail="Organisation introuvable.")
+    with _transaction_tenant(organization_id) as pile:
+        org = pile.repository.get_organisation(organization_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="Organisation introuvable.")
 
-    _valider_periode(periode)
+        _valider_periode(periode)
 
-    content, total_debit, total_credit = generer_fec_lignes(
-        conn=_conn,
-        organization_id=organization_id,
-        periode=periode,
-    )
-    suffix = periode if periode else "ALL"
-    filename = f"FEC_{str(organization_id)[:8]}_{suffix}.txt"
+        content, total_debit, total_credit = generer_fec_lignes(
+            conn=pile.conn,
+            organization_id=organization_id,
+            periode=periode,
+        )
+        suffix = periode if periode else "ALL"
+        filename = f"FEC_{str(organization_id)[:8]}_{suffix}.txt"
 
-    headers = {
-        "Content-Disposition": f'attachment; filename="{filename}"',
-        "X-FEC-Total-Debit": f"{total_debit:.2f}",
-        "X-FEC-Total-Credit": f"{total_credit:.2f}",
-        "X-FEC-Equilibre": "true" if total_debit == total_credit else "false",
-    }
-    return Response(
-        content=content.encode("utf-8"),
-        media_type="text/plain; charset=utf-8",
-        headers=headers,
-    )
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-FEC-Total-Debit": f"{total_debit:.2f}",
+            "X-FEC-Total-Credit": f"{total_credit:.2f}",
+            "X-FEC-Equilibre": "true" if total_debit == total_credit else "false",
+        }
+        return Response(
+            content=content.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers=headers,
+        )
 
 
 @app.post("/webhooks/paiement")
@@ -891,13 +949,14 @@ async def post_webhook_paiement(
             raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     try:
-        resultat = _gestionnaire_webhooks.traiter_evenement(
-            event_id=payload.event_id,
-            organization_id=payload.organization_id,
-            type_evenement=payload.type_evenement,
-            acteur_id=acteur_id,
-            reference_externe=payload.reference_externe,
-        )
+        with _transaction_tenant(payload.organization_id) as pile:
+            resultat = pile.gestionnaire_webhooks.traiter_evenement(
+                event_id=payload.event_id,
+                organization_id=payload.organization_id,
+                type_evenement=payload.type_evenement,
+                acteur_id=acteur_id,
+                reference_externe=payload.reference_externe,
+            )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

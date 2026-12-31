@@ -10,7 +10,7 @@ def test_cloture_refusee_si_brouillon_puis_ok_et_bloque_423():
     periode = "2026-10"
 
     # Réouvre la période si un run précédent l'a laissée clôturée
-    with api_main._conn.cursor() as cur:
+    with api_main.pooled_admin_transaction() as _conn_admin, _conn_admin.cursor() as cur:
         cur.execute(
             "DELETE FROM periodes_comptables WHERE organization_id = %s AND periode = %s",
             (str(org_id), periode),

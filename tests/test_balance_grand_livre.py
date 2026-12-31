@@ -17,7 +17,7 @@ def test_balance_et_grand_livre_coherence_et_filtre_brouillard():
     periode = "2026-09"
 
     # Nettoyage pour garantir l'idempotence sur la base partagée
-    with api_main._conn.cursor() as cur:
+    with api_main.pooled_admin_transaction() as _conn_admin, _conn_admin.cursor() as cur:
         cur.execute(
             """
             DELETE FROM lignes_ecriture_comptable
