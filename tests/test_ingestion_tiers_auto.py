@@ -6,14 +6,20 @@ from app.integrations.entreprise.recherche_gouv import EntrepriseEnrichie
 from app.modules.tenancy_mandates.ingestion_ia import PipelineIngestionIA
 
 class _Conn:
-    def __init__(self):
+    def __init__(self, tiers_id_existant=None):
         self.calls = []
         self._sql = ""
+        self._params = None
+        self.tiers_id_existant = tiers_id_existant
     def execute(self, sql, params=None):
         self.calls.append((sql, params))
         self._sql = sql
+        self._params = params
         return self
     def fetchone(self):
+        if "INSERT INTO tiers_commerciaux" in self._sql:
+            return (self.tiers_id_existant or self._params[0],
+                    self._params[3], self._params[6])
         return None  # ni doublon, ni tiers existant
 
 class _Extracteur:
@@ -50,8 +56,8 @@ _BASE = {
     "compte_tiers_pcg": "401000", "confiance_ia": "0.950",
 }
 
-def _ingerer(tmp_path, extraction):
-    conn, moteur = _Conn(), _Moteur()
+def _ingerer(tmp_path, extraction, conn=None):
+    conn, moteur = conn or _Conn(), _Moteur()
     pipeline = PipelineIngestionIA(
         conn=conn, moteur_compta=moteur, stockage_dir=tmp_path,
         extracteur=_Extracteur(extraction), client_entreprises=_Client())
@@ -79,3 +85,12 @@ def test_siren_manquant_bloque(tmp_path):
     assert "SIREN_MANQUANT" in res.anomalies
     assert moteur.lignes is None
     assert res.statut_traitement == "A_VERIFIER"
+
+
+def test_conflit_tiers_recupere_id_existant(tmp_path):
+    id_existant = str(uuid4())
+    res, conn, moteur = _ingerer(
+        tmp_path, _BASE, conn=_Conn(tiers_id_existant=id_existant))
+    piece = [c for c in conn.calls if "INSERT INTO pieces_justificatives" in c[0]][0]
+    assert id_existant in piece[1][-3]  # extraction_brute_json
+    assert res.anomalies == []

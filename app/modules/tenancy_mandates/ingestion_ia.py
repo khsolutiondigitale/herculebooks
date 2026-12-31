@@ -361,20 +361,26 @@ class PipelineIngestionIA:
                     compte_tiers = prefixe + siren_extrait
                     tiers_id = uuid4()
                     siret_tiers = siret_extrait or (info.siret if len(info.siret) == 14 else None)
-                    self.conn.execute(
+                    tiers_cree = self.conn.execute(
                         """
                         INSERT INTO tiers_commerciaux (
                             id, organization_id, type_tiers, code_tiers,
                             raison_sociale, siret, compte_pcg_rattache
                         ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (organization_id, code_tiers) DO NOTHING
+                        ON CONFLICT (organization_id, code_tiers) DO UPDATE
+                            SET siret = COALESCE(tiers_commerciaux.siret, EXCLUDED.siret)
+                        RETURNING id, code_tiers, compte_pcg_rattache
                         """,
                         (
                             str(tiers_id), str(organization_id), type_attendu,
                             code_tiers, info.raison_sociale[:255], siret_tiers,
                             compte_tiers,
                         ),
-                    )
+                    ).fetchone()
+                    if tiers_cree:
+                        tiers_id, code_tiers, compte_tiers = (
+                            tiers_cree[0], tiers_cree[1], tiers_cree[2],
+                        )
                     extraction["tiers_id"] = str(tiers_id)
                     extraction["tiers_code"] = code_tiers
                     extraction["tiers_raison_sociale"] = info.raison_sociale
