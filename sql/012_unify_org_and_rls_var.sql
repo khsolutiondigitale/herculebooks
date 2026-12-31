@@ -38,6 +38,8 @@ DO $$
 BEGIN
     IF to_regclass('public.organizations') IS NULL
        AND to_regclass('public.organisations') IS NOT NULL THEN
-        EXECUTE 'CREATE VIEW public.organizations AS SELECT * FROM public.organisations;';
+        EXECUTE 'CREATE VIEW public.organizations
+                 WITH (security_invoker = true)
+                 AS SELECT * FROM public.organisations;';
     END IF;
 END $$;

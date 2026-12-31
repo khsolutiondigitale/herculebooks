@@ -253,8 +253,8 @@ def test_prod_strict_jwt_org_guard_et_audit() -> None:
     sub_app = FastAPI()
     sub_app.include_router(
         build_engines_router(
-            conn_provider=lambda: api_main._conn,
-            ledger_provider=lambda conn: api_main._moteur_compta,
+            tenant_conn_provider=lambda org_id: api_main.pooled_tenant_transaction(org_id),
+            ledger_provider=lambda conn: api_main._construire_pile(conn).moteur_compta,
             org_exists_provider=lambda oid: oid in {org_id, other_org_id},
             env_mode=EnvironmentMode.PROD,
             jwt_secret=secret,

@@ -117,7 +117,12 @@ def test_creation_et_validation_ecriture_avec_audit(monkeypatch) -> None:
                 lignes=(),
             )
 
-    monkeypatch.setattr(api_main, "_moteur_compta", _FakeMoteur())
+    _pile_reelle = api_main._construire_pile
+    def _pile_avec_fake(conn):
+        pile = _pile_reelle(conn)
+        pile.moteur_compta = _FakeMoteur()
+        return pile
+    monkeypatch.setattr(api_main, "_construire_pile", _pile_avec_fake)
 
     payload = {
         "journal_code": "VE",
@@ -156,7 +161,12 @@ def test_ecriture_bloquee_si_dossier_gele(monkeypatch) -> None:
         def creer_ecriture(self, **kwargs):
             raise EcritureBloqueeError("Écriture bloquée : dossier en statut 'lecture_gel_ecriture'.")
 
-    monkeypatch.setattr(api_main, "_moteur_compta", _FakeMoteurBloque())
+    _pile_reelle = api_main._construire_pile
+    def _pile_avec_fake(conn):
+        pile = _pile_reelle(conn)
+        pile.moteur_compta = _FakeMoteurBloque()
+        return pile
+    monkeypatch.setattr(api_main, "_construire_pile", _pile_avec_fake)
 
     payload = {
         "journal_code": "OD",

@@ -106,3 +106,76 @@ def tenant_db_transaction(
         raise
     else:
         conn.close()
+
+# ---------------------------------------------------------------------------
+# Pool de connexions (verrou 2 : plus de connexion globale partagee)
+# ---------------------------------------------------------------------------
+
+_pool: Any = None
+
+def get_pool() -> Any:
+    """Retourne le pool partage, cree paresseusement au premier appel."""
+    global _pool
+    if _pool is None:
+        dsn = get_database_url()
+        if not dsn:
+            raise DatabaseConfigError(
+                "DATABASE_URL n'est pas configuree pour ouvrir le pool PostgreSQL."
+            )
+        from psycopg_pool import ConnectionPool
+
+        _pool = ConnectionPool(
+            conninfo=dsn,
+            min_size=2,
+            max_size=10,
+            kwargs={"autocommit": False},
+            open=True,
+        )
+        import atexit
+
+        atexit.register(close_pool)
+    return _pool
+
+def close_pool() -> None:
+    """Ferme le pool proprement (arret de l'application, tests)."""
+    global _pool
+    if _pool is not None:
+        _pool.close()
+        _pool = None
+
+@contextmanager
+def pooled_tenant_transaction(
+    organization_id: str | UUID,
+) -> Iterator[Any]:
+    """
+    Transaction cloisonnee RLS sur une connexion du pool.
+    Le set_config en LOCAL meurt avec la transaction :
+    aucune fuite de contexte tenant entre clients.
+    """
+    tenant_uuid = _normalize_tenant_id(organization_id)
+    pool = get_pool()
+    with pool.connection() as conn:
+        try:
+            _apply_tenant_rls(conn, tenant_uuid)
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+@contextmanager
+def pooled_admin_transaction() -> Iterator[Any]:
+    """
+    Transaction SANS contexte tenant, sur une connexion du pool.
+    Reservee au bootstrap (creation de la demo) et a l'administration :
+    ne jamais l'utiliser pour servir une requete d'un client.
+    """
+    pool = get_pool()
+    with pool.connection() as conn:
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise

@@ -208,7 +208,7 @@ def _serialiser_resultat(obj: Any) -> Any:
 
 def build_engines_router(
     *,
-    conn_provider: Callable[[], Any],
+    tenant_conn_provider: Callable[[UUID], Any],
     ledger_provider: Callable[[Any], MoteurEcrituresComptables],
     org_exists_provider: Callable[[UUID], bool],
     env_mode: EnvironmentMode = EnvironmentMode.DEV,
@@ -358,13 +358,13 @@ def build_engines_router(
                 action="tva.ca3.read",
                 required=False,
             )
-        conn = conn_provider()
-        moteur = MoteurTVACA3(conn=conn, moteur_compta=ledger_provider(conn))
-        res = moteur.calculer_ca3(
-            profil=_to_profil(organization_id, payload.profil),
-            periode=payload.periode,
-        )
-        return res.to_dict()
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = MoteurTVACA3(conn=conn, moteur_compta=ledger_provider(conn))
+            res = moteur.calculer_ca3(
+                profil=_to_profil(organization_id, payload.profil),
+                periode=payload.periode,
+            )
+            return res.to_dict()
 
     @router.post("/organisations/{organization_id}/tva/ca3/liquidation")
     def ca3_liquidation(
@@ -382,29 +382,29 @@ def build_engines_router(
             required=True,
         )
         assert acteur_id is not None
-        conn = conn_provider()
-        moteur = MoteurTVACA3(conn=conn, moteur_compta=ledger_provider(conn))
-        try:
-            res = moteur.generer_od_liquidation(
-                profil=_to_profil(organization_id, payload.profil),
-                periode=payload.periode,
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = MoteurTVACA3(conn=conn, moteur_compta=ledger_provider(conn))
+            try:
+                res = moteur.generer_od_liquidation(
+                    profil=_to_profil(organization_id, payload.profil),
+                    periode=payload.periode,
+                    acteur_id=acteur_id,
+                    date_ecriture=payload.date_ecriture,
+                    bareme_version=payload.bareme_version,
+                )
+            except EcritureBloqueeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            data = res.to_dict()
+            _tracer_audit(
+                organization_id=organization_id,
                 acteur_id=acteur_id,
-                date_ecriture=payload.date_ecriture,
-                bareme_version=payload.bareme_version,
+                entity_type="tva_ca3_liquidation",
+                entity_id=payload.periode,
+                action="CA3_LIQUIDATED",
+                payload={"periode": payload.periode, "bareme_version": payload.bareme_version},
+                rule_version=payload.bareme_version,
             )
-        except EcritureBloqueeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        data = res.to_dict()
-        _tracer_audit(
-            organization_id=organization_id,
-            acteur_id=acteur_id,
-            entity_type="tva_ca3_liquidation",
-            entity_id=payload.periode,
-            action="CA3_LIQUIDATED",
-            payload={"periode": payload.periode, "bareme_version": payload.bareme_version},
-            rule_version=payload.bareme_version,
-        )
-        return data
+            return data
 
     @router.post("/organisations/{organization_id}/fiscal-social/bilan")
     def fiscal_social_bilan(
@@ -422,19 +422,19 @@ def build_engines_router(
                 action="fiscal_social.read",
                 required=False,
             )
-        conn = conn_provider()
-        moteur = MoteurFiscalSocial(conn=conn, moteur_compta=ledger_provider(conn))
-        res = moteur.calculer_bilan(
-            profil=_to_profil(organization_id, payload.profil),
-            baremes=_to_baremes(payload.baremes),
-            periode=payload.periode,
-            date_reference=payload.date_reference,
-            resultat_comptable_annuel_estime=payload.resultat_comptable_annuel_estime,
-            charges_non_deductibles_annuelles=payload.charges_non_deductibles_annuelles,
-            subventions_a_deduire_annuelles=payload.subventions_a_deduire_annuelles,
-            dividendes_distribues_periode=payload.dividendes_distribues_periode,
-        )
-        return res.to_dict()
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = MoteurFiscalSocial(conn=conn, moteur_compta=ledger_provider(conn))
+            res = moteur.calculer_bilan(
+                profil=_to_profil(organization_id, payload.profil),
+                baremes=_to_baremes(payload.baremes),
+                periode=payload.periode,
+                date_reference=payload.date_reference,
+                resultat_comptable_annuel_estime=payload.resultat_comptable_annuel_estime,
+                charges_non_deductibles_annuelles=payload.charges_non_deductibles_annuelles,
+                subventions_a_deduire_annuelles=payload.subventions_a_deduire_annuelles,
+                dividendes_distribues_periode=payload.dividendes_distribues_periode,
+            )
+            return res.to_dict()
 
     @router.post("/organisations/{organization_id}/fiscal-social/ecritures")
     def fiscal_social_ecritures(
@@ -452,29 +452,29 @@ def build_engines_router(
             required=True,
         )
         assert acteur_id is not None
-        conn = conn_provider()
-        moteur = MoteurFiscalSocial(conn=conn, moteur_compta=ledger_provider(conn))
-        res = moteur.generer_ecritures_et_snapshot(
-            profil=_to_profil(organization_id, payload.profil),
-            baremes=_to_baremes(payload.baremes),
-            periode=payload.periode,
-            date_reference=payload.date_reference,
-            acteur_id=acteur_id,
-            resultat_comptable_annuel_estime=payload.resultat_comptable_annuel_estime,
-            charges_non_deductibles_annuelles=payload.charges_non_deductibles_annuelles,
-            subventions_a_deduire_annuelles=payload.subventions_a_deduire_annuelles,
-            dividendes_distribues_periode=payload.dividendes_distribues_periode,
-        )
-        data = res.to_dict()
-        _tracer_audit(
-            organization_id=organization_id,
-            acteur_id=acteur_id,
-            entity_type="fiscal_social_snapshot",
-            entity_id=payload.periode,
-            action="FISCAL_SOCIAL_POSTED",
-            payload={"periode": payload.periode},
-        )
-        return data
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = MoteurFiscalSocial(conn=conn, moteur_compta=ledger_provider(conn))
+            res = moteur.generer_ecritures_et_snapshot(
+                profil=_to_profil(organization_id, payload.profil),
+                baremes=_to_baremes(payload.baremes),
+                periode=payload.periode,
+                date_reference=payload.date_reference,
+                acteur_id=acteur_id,
+                resultat_comptable_annuel_estime=payload.resultat_comptable_annuel_estime,
+                charges_non_deductibles_annuelles=payload.charges_non_deductibles_annuelles,
+                subventions_a_deduire_annuelles=payload.subventions_a_deduire_annuelles,
+                dividendes_distribues_periode=payload.dividendes_distribues_periode,
+            )
+            data = res.to_dict()
+            _tracer_audit(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                entity_type="fiscal_social_snapshot",
+                entity_id=payload.periode,
+                action="FISCAL_SOCIAL_POSTED",
+                payload={"periode": payload.periode},
+            )
+            return data
 
     @router.post("/organisations/{organization_id}/crm/documents/{document_id}/comptabiliser")
     def crm_comptabiliser_document(
@@ -493,29 +493,29 @@ def build_engines_router(
             required=True,
         )
         assert acteur_id is not None
-        conn = conn_provider()
-        moteur = MoteurCRMBanqueIA(conn=conn, moteur_compta=ledger_provider(conn))
-        try:
-            ecriture_id = moteur.comptabiliser_document(
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = MoteurCRMBanqueIA(conn=conn, moteur_compta=ledger_provider(conn))
+            try:
+                ecriture_id = moteur.comptabiliser_document(
+                    organization_id=organization_id,
+                    acteur_id=acteur_id,
+                    document_id=document_id,
+                    compte_produit_ou_charge=payload.compte_produit_ou_charge,
+                    compte_tva=payload.compte_tva,
+                )
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            _tracer_audit(
                 organization_id=organization_id,
                 acteur_id=acteur_id,
-                document_id=document_id,
-                compte_produit_ou_charge=payload.compte_produit_ou_charge,
-                compte_tva=payload.compte_tva,
+                entity_type="crm_document",
+                entity_id=str(document_id),
+                action="DOCUMENT_POSTED",
+                payload={"ecriture_comptable_id": str(ecriture_id)},
             )
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        _tracer_audit(
-            organization_id=organization_id,
-            acteur_id=acteur_id,
-            entity_type="crm_document",
-            entity_id=str(document_id),
-            action="DOCUMENT_POSTED",
-            payload={"ecriture_comptable_id": str(ecriture_id)},
-        )
-        return {"document_id": str(document_id), "ecriture_comptable_id": str(ecriture_id)}
+            return {"document_id": str(document_id), "ecriture_comptable_id": str(ecriture_id)}
 
     @router.post("/organisations/{organization_id}/banque/rapprocher")
     def banque_rapprocher(
@@ -533,58 +533,58 @@ def build_engines_router(
             required=True,
         )
         assert acteur_id is not None
-        conn = conn_provider()
-        moteur = MoteurCRMBanqueIA(conn=conn, moteur_compta=ledger_provider(conn))
-        mvt = MouvementBancaireCandidat(
-            id=payload.mouvement_id,
-            reference_externe=payload.reference_externe,
-            date_operation=payload.date_operation,
-            libelle_banque=payload.libelle_banque,
-            montant=payload.montant,
-            sens=payload.sens,
-            compte_banque_pcg=payload.compte_banque_pcg,
-        )
-        candidats = [
-            DocumentCommercialCandidat(
-                id=c.id,
-                tiers_id=c.tiers_id,
-                type_document=c.type_document,
-                numero_document=c.numero_document,
-                montant_ttc=c.montant_ttc,
-                date_emission=c.date_emission,
-                compte_tiers_pcg=c.compte_tiers_pcg,
-                raison_sociale=c.raison_sociale,
-                statut=c.statut,
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = MoteurCRMBanqueIA(conn=conn, moteur_compta=ledger_provider(conn))
+            mvt = MouvementBancaireCandidat(
+                id=payload.mouvement_id,
+                reference_externe=payload.reference_externe,
+                date_operation=payload.date_operation,
+                libelle_banque=payload.libelle_banque,
+                montant=payload.montant,
+                sens=payload.sens,
+                compte_banque_pcg=payload.compte_banque_pcg,
             )
-            for c in payload.candidats
-        ]
-        res = moteur.rapprocher_mouvement(
-            organization_id=organization_id,
-            acteur_id=acteur_id,
-            periode_reglement=payload.periode_reglement,
-            mouvement=mvt,
-            candidats=candidats,
-        )
-        _tracer_audit(
-            organization_id=organization_id,
-            acteur_id=acteur_id,
-            entity_type="bank_movement",
-            entity_id=str(res.mouvement_id),
-            action="BANK_RECONCILED",
-            payload={"statut": res.statut_rapprochement},
-        )
-        return {
-            "mouvement_id": str(res.mouvement_id),
-            "document_commercial_id": (
-                str(res.document_commercial_id) if res.document_commercial_id else None
-            ),
-            "statut_rapprochement": res.statut_rapprochement,
-            "score_confiance_ia": f"{res.score_confiance_ia:.3f}",
-            "ecriture_reglement_id": (
-                str(res.ecriture_reglement_id) if res.ecriture_reglement_id else None
-            ),
-            "motif": res.motif,
-        }
+            candidats = [
+                DocumentCommercialCandidat(
+                    id=c.id,
+                    tiers_id=c.tiers_id,
+                    type_document=c.type_document,
+                    numero_document=c.numero_document,
+                    montant_ttc=c.montant_ttc,
+                    date_emission=c.date_emission,
+                    compte_tiers_pcg=c.compte_tiers_pcg,
+                    raison_sociale=c.raison_sociale,
+                    statut=c.statut,
+                )
+                for c in payload.candidats
+            ]
+            res = moteur.rapprocher_mouvement(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                periode_reglement=payload.periode_reglement,
+                mouvement=mvt,
+                candidats=candidats,
+            )
+            _tracer_audit(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                entity_type="bank_movement",
+                entity_id=str(res.mouvement_id),
+                action="BANK_RECONCILED",
+                payload={"statut": res.statut_rapprochement},
+            )
+            return {
+                "mouvement_id": str(res.mouvement_id),
+                "document_commercial_id": (
+                    str(res.document_commercial_id) if res.document_commercial_id else None
+                ),
+                "statut_rapprochement": res.statut_rapprochement,
+                "score_confiance_ia": f"{res.score_confiance_ia:.3f}",
+                "ecriture_reglement_id": (
+                    str(res.ecriture_reglement_id) if res.ecriture_reglement_id else None
+                ),
+                "motif": res.motif,
+            }
 
     @router.post("/organisations/{organization_id}/ingestion/pieces")
     def ingerer_piece_ia(
@@ -619,49 +619,49 @@ def build_engines_router(
         if not nom_fichier:
             raise HTTPException(status_code=400, detail="nom_fichier invalide.")
 
-        conn = conn_provider()
-        moteur = ledger_provider(conn)
-        stockage_dir = _resoudre_stockage_dir()
-        stockage_dir.mkdir(parents=True, exist_ok=True)
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = ledger_provider(conn)
+            stockage_dir = _resoudre_stockage_dir()
+            stockage_dir.mkdir(parents=True, exist_ok=True)
 
-        pipeline = PipelineIngestionIA(
-            conn=conn,
-            moteur_compta=moteur,
-            stockage_dir=stockage_dir,
-        )
+            pipeline = PipelineIngestionIA(
+                conn=conn,
+                moteur_compta=moteur,
+                stockage_dir=stockage_dir,
+            )
 
-        res = _executer_avec_contexte_rls(
-            conn,
-            organization_id,
-            lambda: pipeline.ingerere_piece(
+            res = _executer_avec_contexte_rls(
+                conn,
+                organization_id,
+                lambda: pipeline.ingerere_piece(
+                    organization_id=organization_id,
+                    acteur_id=acteur_id,
+                    source_type=payload.source_type,
+                    nom_fichier=nom_fichier,
+                    mime_type=payload.mime_type,
+                    contenu_bytes=contenu_bytes,
+                    periode_cible=payload.periode_cible,
+                    source_ref=payload.source_ref,
+                    texte_ocr=payload.texte_ocr,
+                    auto_creer_brouillard=payload.auto_creer_brouillard,
+                ),
+            )
+
+            piece_id = getattr(res, "piece_id", None)
+            statut = getattr(res, "statut", None)
+            _tracer_audit(
                 organization_id=organization_id,
                 acteur_id=acteur_id,
-                source_type=payload.source_type,
-                nom_fichier=nom_fichier,
-                mime_type=payload.mime_type,
-                contenu_bytes=contenu_bytes,
-                periode_cible=payload.periode_cible,
-                source_ref=payload.source_ref,
-                texte_ocr=payload.texte_ocr,
-                auto_creer_brouillard=payload.auto_creer_brouillard,
-            ),
-        )
-
-        piece_id = getattr(res, "piece_id", None)
-        statut = getattr(res, "statut", None)
-        _tracer_audit(
-            organization_id=organization_id,
-            acteur_id=acteur_id,
-            entity_type="piece_justificative",
-            entity_id=str(piece_id) if piece_id is not None else "",
-            action="INGESTION_PIECE_CREATED",
-            payload={
-                "statut": statut,
-                "periode_cible": payload.periode_cible,
-                "nom_fichier": nom_fichier,
-            },
-        )
-        return _serialiser_resultat(res)
+                entity_type="piece_justificative",
+                entity_id=str(piece_id) if piece_id is not None else "",
+                action="INGESTION_PIECE_CREATED",
+                payload={
+                    "statut": statut,
+                    "periode_cible": payload.periode_cible,
+                    "nom_fichier": nom_fichier,
+                },
+            )
+            return _serialiser_resultat(res)
 
     @router.post("/organisations/{organization_id}/mail/boites/{boite_id}/synchroniser")
     def synchroniser_boite_mail(
@@ -682,63 +682,63 @@ def build_engines_router(
         )
         assert acteur_id is not None
 
-        conn = conn_provider()
-        moteur = ledger_provider(conn)
-        stockage_dir = _resoudre_stockage_dir()
-        stockage_dir.mkdir(parents=True, exist_ok=True)
+        with tenant_conn_provider(organization_id) as conn:
+            moteur = ledger_provider(conn)
+            stockage_dir = _resoudre_stockage_dir()
+            stockage_dir.mkdir(parents=True, exist_ok=True)
 
-        pipeline = PipelineIngestionIA(
-            conn=conn,
-            moteur_compta=moteur,
-            stockage_dir=stockage_dir,
-        )
-        client_mail = (
-            mail_client_provider() if mail_client_provider is not None else None
-        )
-        collecteur = CollecteurMailIngestion(
-            conn=conn,
-            pipeline=pipeline,
-            client_mail=client_mail,
-        )
-
-        def _run_sync() -> Any:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT actif
-                    FROM public.boites_mail_config
-                    WHERE id = %s AND organization_id = %s;
-                    """,
-                    (str(boite_id), str(organization_id)),
-                )
-                row = cur.fetchone()
-            if row is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Boîte mail introuvable pour cette organisation.",
-                )
-            if not bool(row[0]):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Boîte mail inactive.",
-                )
-            return collecteur.synchroniser_boite(
-                boite_id=boite_id,
-                acteur_id=acteur_id,
-                periode_cible=payload.periode_cible,
-                mot_de_passe_override=payload.mot_de_passe_override,
+            pipeline = PipelineIngestionIA(
+                conn=conn,
+                moteur_compta=moteur,
+                stockage_dir=stockage_dir,
+            )
+            client_mail = (
+                mail_client_provider() if mail_client_provider is not None else None
+            )
+            collecteur = CollecteurMailIngestion(
+                conn=conn,
+                pipeline=pipeline,
+                client_mail=client_mail,
             )
 
-        rapport = _executer_avec_contexte_rls(conn, organization_id, _run_sync)
+            def _run_sync() -> Any:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT actif
+                        FROM public.boites_mail_config
+                        WHERE id = %s AND organization_id = %s;
+                        """,
+                        (str(boite_id), str(organization_id)),
+                    )
+                    row = cur.fetchone()
+                if row is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Boîte mail introuvable pour cette organisation.",
+                    )
+                if not bool(row[0]):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Boîte mail inactive.",
+                    )
+                return collecteur.synchroniser_boite(
+                    boite_id=boite_id,
+                    acteur_id=acteur_id,
+                    periode_cible=payload.periode_cible,
+                    mot_de_passe_override=payload.mot_de_passe_override,
+                )
 
-        _tracer_audit(
-            organization_id=organization_id,
-            acteur_id=acteur_id,
-            entity_type="boite_mail",
-            entity_id=str(boite_id),
-            action="MAIL_BOITE_SYNCED",
-            payload={"periode_cible": payload.periode_cible},
-        )
-        return _serialiser_resultat(rapport)
+            rapport = _executer_avec_contexte_rls(conn, organization_id, _run_sync)
+
+            _tracer_audit(
+                organization_id=organization_id,
+                acteur_id=acteur_id,
+                entity_type="boite_mail",
+                entity_id=str(boite_id),
+                action="MAIL_BOITE_SYNCED",
+                payload={"periode_cible": payload.periode_cible},
+            )
+            return _serialiser_resultat(rapport)
 
     return router
