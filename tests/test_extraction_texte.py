@@ -80,3 +80,13 @@ def test_taux_tva_pas_pris_pour_montant():
     r = _extraire("FACTURE\nTVA 20%\nTOTAL TTC 120,00")
     assert r["montant_tva"] == "20.00"
     assert r["montant_ht"] == "100.00"
+
+def test_contexte_mail_ne_masque_pas_le_pdf():
+    pdf = _pdf_avec_texte("FACTURE ACHAT TOTAL TTC 120,00 TVA 20,00 HT 100,00")
+    r = ExtracteurHeuristiqueIA().extraire(
+        nom_fichier="facture.pdf",
+        mime_type="application/pdf",
+        contenu_bytes=pdf,
+        texte_ocr="Votre facture est disponible\nfournisseur@example.fr\nMerci de votre confiance",
+    )
+    assert r["montant_ttc"] == "120.00"

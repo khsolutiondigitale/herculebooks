@@ -44,13 +44,16 @@ class ExtracteurHeuristiqueIA:
         contenu_bytes: bytes,
         texte_ocr: str | None = None,
     ) -> dict[str, Any]:
-        texte = (texte_ocr or "").strip()
-        if not texte:
-            texte = extraire_texte_document(
-                nom_fichier=nom_fichier,
-                mime_type=mime_type,
-                contenu_bytes=contenu_bytes,
-            ) or ""
+        # Le document prime : texte_ocr peut etre un simple contexte
+        # (sujet/corps de mail) sans les montants de la piece.
+        texte_document = extraire_texte_document(
+            nom_fichier=nom_fichier,
+            mime_type=mime_type,
+            contenu_bytes=contenu_bytes,
+        )
+        texte = "\n".join(
+            t for t in (texte_document, (texte_ocr or "").strip()) if t
+        )
 
         upper = f"{nom_fichier} {texte}".upper()
         if "AVOIR" in upper or "CREDIT NOTE" in upper:
