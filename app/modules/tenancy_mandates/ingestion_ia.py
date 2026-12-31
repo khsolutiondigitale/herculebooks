@@ -69,15 +69,22 @@ class ExtracteurHeuristiqueIA:
             type_doc = "INCONNU"
             journal = "OD"
 
-        siret_match = re.search(r"\b(\d{14})\b", texte)
-        siret = siret_match.group(1) if siret_match else None
+        siret_match = re.search(r"\b(\d{3}[ ]?\d{3}[ ]?\d{3}[ ]?\d{5})\b", texte)
+        siret = siret_match.group(1).replace(" ", "") if siret_match else None
 
-        date_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", texte)
-        date_doc = date_match.group(1) if date_match else date.today().isoformat()
+        date_doc = self._extraire_date(texte) or date.today().isoformat()
 
-        ttc = self._extraire_montant(texte, r"(?:TTC|TOTAL)\s*[:=]?\s*(\d+(?:[.,]\d{1,2})?)")
-        tva = self._extraire_montant(texte, r"(?:TVA|VAT)\s*[:=]?\s*(\d+(?:[.,]\d{1,2})?)")
-        ht = self._extraire_montant(texte, r"(?:HT|NET)\s*[:=]?\s*(\d+(?:[.,]\d{1,2})?)")
+        montant = r"(\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{2})?|\d+(?:[.,]\d{2})?)"
+        ttc = self._extraire_montant(
+            texte, r"(?:TTC|TOTAL(?!\s*(?:HT|TVA)))\b[^0-9]{0,15}?" + montant + r"(?!\d)(?!\s*%)"
+        )
+        tva = self._extraire_montant(
+            texte,
+            r"(?:TVA|VAT)(?:\s*\(?\d+(?:[.,]\d+)?\s*%\)?)?[^0-9]{0,10}?" + montant + r"(?!\d)(?!\s*%)",
+        )
+        ht = self._extraire_montant(
+            texte, r"(?:HT|NET)\b[^0-9]{0,15}?" + montant + r"(?!\d)(?!\s*%)"
+        )
 
         if ttc is not None and ht is None and tva is not None:
             ht = (ttc - tva).quantize(QUANT_CENT)
@@ -132,12 +139,45 @@ class ExtracteurHeuristiqueIA:
         m = re.search(motif, texte, flags=re.IGNORECASE)
         if not m:
             return None
-        raw = m.group(1).replace(",", ".")
+        raw = re.sub(r"[ \u00a0\u202f]", "", m.group(1)).replace(",", ".")
         try:
             val = Decimal(raw).quantize(QUANT_CENT)
             return val if val >= 0 else None
         except InvalidOperation:
             return None
+
+    @staticmethod
+    def _extraire_date(texte: str) -> str | None:
+        m = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", texte)
+        if m:
+            return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        m = re.search(r"\b(\d{1,2})[/.\-](\d{1,2})[/.\-](20\d{2})\b", texte)
+        if m:
+            jour, mois, annee = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            try:
+                return date(annee, mois, jour).isoformat()
+            except ValueError:
+                return None
+        mois_fr = {
+            "janvier": 1, "fevrier": 2, "mars": 3, "avril": 4, "mai": 5,
+            "juin": 6, "juillet": 7, "aout": 8, "septembre": 9,
+            "octobre": 10, "novembre": 11, "decembre": 12,
+        }
+        texte_sans_accents = (
+            texte.lower()
+            .replace("\u00e9", "e").replace("\u00e8", "e")
+            .replace("\u00fb", "u").replace("\u00e0", "a")
+        )
+        m = re.search(
+            r"\b(\d{1,2})\s+(" + "|".join(mois_fr) + r")\s+(20\d{2})\b",
+            texte_sans_accents,
+        )
+        if m:
+            try:
+                return date(int(m.group(3)), mois_fr[m.group(2)], int(m.group(1))).isoformat()
+            except ValueError:
+                return None
+        return None
 
     @staticmethod
     def _extraire_fournisseur(texte: str) -> str | None:

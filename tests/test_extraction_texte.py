@@ -51,3 +51,32 @@ def test_extracteur_lit_le_pdf_sans_texte_ocr():
     )
     assert resultat["montant_ttc"] == "120.00"
     assert resultat["type_document"] == "FACTURE_ACHAT"
+
+def _extraire(texte: str) -> dict:
+    return ExtracteurHeuristiqueIA().extraire(
+        nom_fichier="facture.pdf",
+        mime_type="application/pdf",
+        contenu_bytes=b"",
+        texte_ocr=texte,
+    )
+
+def test_montants_format_francais():
+    r = _extraire(
+        "FACTURE\nSIRET 123 456 789 00012\nDate : 31/12/2026\n"
+        "Total HT : 1 028,80\nTVA (20 %) : 205,76\nTotal TTC : 1 234,56 EUR"
+    )
+    assert r["montant_ht"] == "1028.80"
+    assert r["montant_tva"] == "205.76"
+    assert r["montant_ttc"] == "1234.56"
+    assert r["date_document"] == "2026-12-31"
+    assert r["fournisseur_siret"] == "12345678900012"
+
+def test_date_en_lettres():
+    r = _extraire("FACTURE du 12 janvier 2026\nTOTAL TTC 120,00")
+    assert r["date_document"] == "2026-01-12"
+    assert r["montant_ttc"] == "120.00"
+
+def test_taux_tva_pas_pris_pour_montant():
+    r = _extraire("FACTURE\nTVA 20%\nTOTAL TTC 120,00")
+    assert r["montant_tva"] == "20.00"
+    assert r["montant_ht"] == "100.00"
