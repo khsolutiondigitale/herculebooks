@@ -14,6 +14,7 @@ from app.modules.tenancy_mandates.accounting_ledger import (
     LigneEcritureInput,
     MoteurEcrituresComptables,
 )
+from app.modules.tenancy_mandates.extraction_texte import extraire_texte_document
 
 QUANT_CENT = Decimal("0.01")
 
@@ -45,10 +46,11 @@ class ExtracteurHeuristiqueIA:
     ) -> dict[str, Any]:
         texte = (texte_ocr or "").strip()
         if not texte:
-            try:
-                texte = contenu_bytes.decode("utf-8", errors="ignore")
-            except Exception:
-                texte = ""
+            texte = extraire_texte_document(
+                nom_fichier=nom_fichier,
+                mime_type=mime_type,
+                contenu_bytes=contenu_bytes,
+            ) or ""
 
         upper = f"{nom_fichier} {texte}".upper()
         if "AVOIR" in upper or "CREDIT NOTE" in upper:
