@@ -77,7 +77,11 @@ class ExtracteurHeuristiqueIA:
 
         date_doc = self._extraire_date(texte) or date.today().isoformat()
 
-        montant = r"(\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{2})?|\d+(?:[.,]\d{2})?)"
+        montant = (
+            r"(\d{1,3}(?:[ \u00a0\u202f]\d{3})+[.,]\d{2}"
+            r"|\d+[.,]\d{2}"
+            r"|\d+(?=\s*(?:\u20ac|EUR)))"
+        )
         ttc = self._extraire_montant(
             texte, r"(?:TTC|TOTAL(?!\s*(?:HT|TVA)))\b[^0-9]{0,15}?" + montant + r"(?!\d)(?!\s*%)"
         )
@@ -100,7 +104,7 @@ class ExtracteurHeuristiqueIA:
         # Comptes PCG suggérés
         if "CARBURANT" in upper or "ESSENCE" in upper or "GAZOLE" in upper:
             compte_charge = "606120"
-        elif "VITRAGE" in upper or "PARE-BRISE" in upper or "PIECE" in upper:
+        elif any(m in upper for m in ("VITRAGE", "PARE-BRISE", "PIECE", "GLASS", "AUTOMOTIVE")):
             compte_charge = "607000"
         elif "LOGICIEL" in upper or "SAAS" in upper or "CLOUD" in upper:
             compte_charge = "651000"

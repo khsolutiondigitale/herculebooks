@@ -90,3 +90,16 @@ def test_contexte_mail_ne_masque_pas_le_pdf():
         texte_ocr="Votre facture est disponible\nfournisseur@example.fr\nMerci de votre confiance",
     )
     assert r["montant_ttc"] == "120.00"
+
+def test_facture_reelle_tableau_tva():
+    r = _extraire(
+        "SARL AUTOMOTIVE GLASS NORD\nFACTURE\n989613\n23/12/2026\n"
+        "Reglement : Carte Bancaire au 23/12/2026 d'un montant de 379,34 EUR\n"
+        "TVA\nBASE TVA\nTaux\nMONTANT TVA\n1\n316,12\n20,00\n63,22\n"
+        "TOTAL TTC\n379,34\nTotal\n316,12\n63,22"
+    )
+    assert r["montant_ttc"] == "379.34"
+    assert r["montant_ht"] == "316.12"
+    assert r["montant_tva"] == "63.22"
+    assert r["date_document"] == "2026-12-23"
+    assert r["compte_charge_pcg"] == "607000"
