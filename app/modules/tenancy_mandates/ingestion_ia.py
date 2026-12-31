@@ -14,6 +14,7 @@ from app.modules.tenancy_mandates.accounting_ledger import (
     LigneEcritureInput,
     MoteurEcrituresComptables,
 )
+from app.integrations.entreprise.recherche_gouv import ClientRechercheEntreprises
 from app.modules.tenancy_mandates.extraction_texte import extraire_texte_document
 
 QUANT_CENT = Decimal("0.01")
@@ -246,12 +247,14 @@ class PipelineIngestionIA:
         moteur_compta: MoteurEcrituresComptables,
         stockage_dir: Path,
         extracteur: ExtracteurDocumentIA | None = None,
+        client_entreprises: ClientRechercheEntreprises | None = None,
         seuil_auto_brouillard: Decimal = Decimal("0.850"),
     ) -> None:
         self.conn = conn
         self.moteur_compta = moteur_compta
         self.stockage_dir = Path(stockage_dir)
         self.extracteur = extracteur or ExtracteurHeuristiqueIA()
+        self.client_entreprises = client_entreprises or ClientRechercheEntreprises(timeout_secondes=3.0)
         self.seuil_auto_brouillard = seuil_auto_brouillard
 
     def ingerere_piece(
@@ -313,7 +316,77 @@ class PipelineIngestionIA:
         tva = Decimal(str(extraction["montant_tva"])) if extraction.get("montant_tva") else None
         ttc = Decimal(str(extraction["montant_ttc"])) if extraction.get("montant_ttc") else None
 
+        # Resolution du tiers par SIRET/SIREN -> compte 401xxx/411xxx reel
+        siret_extrait = extraction.get("fournisseur_siret")
+        siren_extrait = extraction.get("fournisseur_siren") or (
+            siret_extrait[:9] if siret_extrait else None
+        )
+        extraction["tiers_reconnu"] = False
+        if siren_extrait and journal in {"AC", "VE"}:
+            type_attendu = "FOURNISSEUR" if journal == "AC" else "CLIENT"
+            tiers_row = self.conn.execute(
+                """
+                SELECT id, code_tiers, compte_pcg_rattache
+                FROM tiers_commerciaux
+                WHERE organization_id = %s AND actif
+                  AND type_tiers IN (%s, 'MIXTE')
+                  AND siret IS NOT NULL
+                  AND (siret = %s OR LEFT(siret, 9) = %s)
+                ORDER BY (siret = %s) DESC
+                LIMIT 1
+                """,
+                (
+                    str(organization_id),
+                    type_attendu,
+                    siret_extrait,
+                    siren_extrait,
+                    siret_extrait,
+                ),
+            ).fetchone()
+            if tiers_row:
+                extraction["tiers_id"] = str(tiers_row[0])
+                extraction["tiers_code"] = tiers_row[1]
+                extraction["compte_tiers_pcg"] = tiers_row[2]
+                extraction["tiers_reconnu"] = True
+            else:
+                # Tiers inconnu : enrichissement officiel puis creation auto
+                info = (
+                    self.client_entreprises.rechercher_par_siret(siret_extrait)
+                    if siret_extrait
+                    else self.client_entreprises.rechercher_par_siren(siren_extrait)
+                )
+                if info and info.siren == siren_extrait and info.etat_administratif == "ACTIF":
+                    prefixe = "401" if journal == "AC" else "411"
+                    code_tiers = ("F" if journal == "AC" else "C") + siren_extrait
+                    compte_tiers = prefixe + siren_extrait
+                    tiers_id = uuid4()
+                    siret_tiers = siret_extrait or (info.siret if len(info.siret) == 14 else None)
+                    self.conn.execute(
+                        """
+                        INSERT INTO tiers_commerciaux (
+                            id, organization_id, type_tiers, code_tiers,
+                            raison_sociale, siret, compte_pcg_rattache
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (organization_id, code_tiers) DO NOTHING
+                        """,
+                        (
+                            str(tiers_id), str(organization_id), type_attendu,
+                            code_tiers, info.raison_sociale[:255], siret_tiers,
+                            compte_tiers,
+                        ),
+                    )
+                    extraction["tiers_id"] = str(tiers_id)
+                    extraction["tiers_code"] = code_tiers
+                    extraction["tiers_raison_sociale"] = info.raison_sociale
+                    extraction["tiers_cree_auto"] = True
+                    extraction["compte_tiers_pcg"] = compte_tiers
+                    extraction["tiers_reconnu"] = True
+
         anomalies: list[str] = []
+        if journal in {"AC", "VE"} and not siren_extrait:
+            anomalies.append("SIREN_MANQUANT")
+        elif siren_extrait and journal in {"AC", "VE"} and not extraction["tiers_reconnu"]:
+            anomalies.append("TIERS_NON_RECONNU")
         if ttc is None or ttc <= 0:
             anomalies.append("MONTANT_TTC_MANQUANT")
         if ht is not None and tva is not None and ttc is not None:

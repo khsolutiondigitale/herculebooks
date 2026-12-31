@@ -44,8 +44,18 @@ class ClientRechercheEntreprises:
         siret_clean = "".join(ch for ch in siret if ch.isdigit())
         if len(siret_clean) != 14:
             return None
+        return self._rechercher(siret_clean, siren_attendu=siret_clean[:9])
 
-        params = urlencode({"q": siret_clean, "per_page": 1})
+    def rechercher_par_siren(self, siren: str) -> EntrepriseEnrichie | None:
+        siren_clean = "".join(ch for ch in siren if ch.isdigit())
+        if len(siren_clean) != 9:
+            return None
+        return self._rechercher(siren_clean, siren_attendu=siren_clean)
+
+    def _rechercher(
+        self, requete: str, *, siren_attendu: str
+    ) -> EntrepriseEnrichie | None:
+        params = urlencode({"q": requete, "per_page": 1})
         url = f"{self.BASE_URL}?{params}"
 
         try:
@@ -59,9 +69,11 @@ class ClientRechercheEntreprises:
             return None
 
         item = resultats[0]
+        if str(item.get("siren") or "") != siren_attendu:
+            return None
         siege = item.get("siege") or {}
-        siret_trouve = str(siege.get("siret") or siret_clean)
-        siren_trouve = str(item.get("siren") or siret_clean[:9])
+        siret_trouve = str(siege.get("siret") or "")
+        siren_trouve = siren_attendu
         nom = str(item.get("nom_complet") or item.get("nom_raison_sociale") or "").strip()
         if not nom:
             return None

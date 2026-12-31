@@ -42,3 +42,14 @@ def test_recherche_siret_gere_erreur_reseau_sans_lever() -> None:
 
     client = ClientRechercheEntreprises(fetcher=failing_fetcher)
     assert client.rechercher_par_siret("44306184100047") is None
+def test_recherche_siren_et_rejet_si_siren_different() -> None:
+    payload = {"results": [{"siren": "804096865", "nom_complet": "AUTOMOTIVE GLASS NORD",
+                             "etat_administratif": "A",
+                             "siege": {"siret": "80409686500017"}}]}
+    client = ClientRechercheEntreprises(
+        fetcher=lambda url, timeout: json.dumps(payload).encode("utf-8"))
+    res = client.rechercher_par_siren("804 096 865")
+    assert res is not None and res.siren == "804096865"
+    assert res.siret == "80409686500017"
+    assert client.rechercher_par_siren("123456789") is None
+    assert client.rechercher_par_siren("123") is None
