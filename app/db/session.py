@@ -131,6 +131,9 @@ def get_pool() -> Any:
             kwargs={"autocommit": False},
             open=True,
         )
+        import atexit
+
+        atexit.register(close_pool)
     return _pool
 
 def close_pool() -> None:

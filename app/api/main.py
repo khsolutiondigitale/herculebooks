@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Iterator
 from dataclasses import dataclass, field
 from datetime import date
@@ -62,7 +62,7 @@ from app.modules.tenancy_mandates.siret_pricing import RegimeTva
 from app.modules.tenancy_mandates.subscription_webhooks import (
     GestionnaireWebhooksAbonnement,
 )
-from app.db.session import pooled_admin_transaction, pooled_tenant_transaction
+from app.db.session import close_pool, pooled_admin_transaction, pooled_tenant_transaction
 from app.security import EnvironmentMode
 
 
@@ -288,7 +288,13 @@ def _organisation_existe(organization_id: UUID) -> bool:
         return repository.get_organisation(organization_id) is not None
 
 
-app = FastAPI(title="HERCULbooks - API")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    close_pool()
+
+
+app = FastAPI(title="HERCULbooks - API", lifespan=_lifespan)
 app.include_router(
     build_engines_router(
         tenant_conn_provider=lambda org_id: pooled_tenant_transaction(org_id),
