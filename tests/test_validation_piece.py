@@ -108,3 +108,12 @@ def test_lister_statut_inconnu_refuse(tmp_path):
     pipeline, _, _ = _pipeline(tmp_path, _ligne())
     with pytest.raises(ValueError, match="STATUT_INCONNU"):
         pipeline.lister_pieces(organization_id=ORG, statut="A_VERIFIER")
+
+def test_source_type_inconnu_refuse(tmp_path):
+    pipeline, conn, _ = _pipeline(tmp_path, _ligne())
+    with pytest.raises(ValueError, match="SOURCE_TYPE_INCONNU"):
+        pipeline.ingerere_piece(
+            organization_id=ORG, acteur_id=ACTEUR, source_type="MAIL",
+            nom_fichier="f.pdf", mime_type="application/pdf",
+            contenu_bytes=b"%PDF", periode_cible="2026-12")
+    assert conn.calls == []

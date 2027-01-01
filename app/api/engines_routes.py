@@ -646,22 +646,25 @@ def build_engines_router(
                 stockage_dir=stockage_dir,
             )
 
-            res = _executer_avec_contexte_rls(
-                conn,
-                organization_id,
-                lambda: pipeline.ingerere_piece(
-                    organization_id=organization_id,
-                    acteur_id=acteur_id,
-                    source_type=payload.source_type,
-                    nom_fichier=nom_fichier,
-                    mime_type=payload.mime_type,
-                    contenu_bytes=contenu_bytes,
-                    periode_cible=payload.periode_cible,
-                    source_ref=payload.source_ref,
-                    texte_ocr=payload.texte_ocr,
-                    auto_creer_brouillard=payload.auto_creer_brouillard,
-                ),
-            )
+            try:
+                res = _executer_avec_contexte_rls(
+                    conn,
+                    organization_id,
+                    lambda: pipeline.ingerere_piece(
+                        organization_id=organization_id,
+                        acteur_id=acteur_id,
+                        source_type=payload.source_type,
+                        nom_fichier=nom_fichier,
+                        mime_type=payload.mime_type,
+                        contenu_bytes=contenu_bytes,
+                        periode_cible=payload.periode_cible,
+                        source_ref=payload.source_ref,
+                        texte_ocr=payload.texte_ocr,
+                        auto_creer_brouillard=payload.auto_creer_brouillard,
+                    ),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
             piece_id = getattr(res, "piece_id", None)
             statut = getattr(res, "statut_traitement", None)

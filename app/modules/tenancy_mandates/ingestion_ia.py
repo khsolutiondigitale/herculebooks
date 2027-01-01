@@ -369,6 +369,9 @@ class PipelineIngestionIA:
         texte_ocr: str | None = None,
         auto_creer_brouillard: bool = True,
     ) -> ResultatIngestion:
+        if source_type not in {"UPLOAD_PHOTO", "SCAN_PDF", "MAIL_IMAP",
+                               "MAIL_GMAIL", "CRM_DOC"}:
+            raise ValueError(f"SOURCE_TYPE_INCONNU:{source_type}")
         sha = hashlib.sha256(contenu_bytes).hexdigest()
 
         existant = self.conn.execute(
@@ -406,6 +409,9 @@ class PipelineIngestionIA:
 
         confiance = Decimal(str(extraction.get("confiance_ia", "0.000")))
         type_doc = extraction.get("type_document") or "INCONNU"
+        if type_doc not in {"FACTURE_ACHAT", "FACTURE_VENTE", "AVOIR",
+                            "TICKET", "BON_COMMANDE", "INCONNU"}:
+            type_doc = "INCONNU"
         journal = extraction.get("journal_suggere") or "OD"
         date_doc_str = extraction.get("date_document") or date.today().isoformat()
         date_doc = date.fromisoformat(date_doc_str)

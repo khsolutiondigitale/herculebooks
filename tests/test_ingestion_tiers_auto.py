@@ -62,7 +62,7 @@ def _ingerer(tmp_path, extraction, conn=None):
         conn=conn, moteur_compta=moteur, stockage_dir=tmp_path,
         extracteur=_Extracteur(extraction), client_entreprises=_Client())
     res = pipeline.ingerere_piece(
-        organization_id=uuid4(), acteur_id=uuid4(), source_type="MAIL",
+        organization_id=uuid4(), acteur_id=uuid4(), source_type="MAIL_IMAP",
         nom_fichier="facture.pdf", mime_type="application/pdf",
         contenu_bytes=b"%PDF-fake", periode_cible="2026-12")
     return res, conn, moteur
