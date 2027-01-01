@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.governance import AuditLogger
@@ -679,6 +679,34 @@ def build_engines_router(
             )
             return _serialiser_resultat(res)
 
+
+
+    @router.get("/organisations/{organization_id}/ingestion/pieces")
+    def lister_pieces_ia(
+        organization_id: UUID,
+        statut: str = Query(default="A_REVISER", max_length=32),
+        limite: int = Query(default=50, ge=1, le=200),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    ) -> dict[str, Any]:
+        _verifier_org(organization_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id, authorization=authorization,
+            x_actor_id=x_actor_id, action="ingestion.piece.list", required=True)
+        assert acteur_id is not None
+        with tenant_conn_provider(organization_id) as conn:
+            pipeline = PipelineIngestionIA(
+                conn=conn, moteur_compta=ledger_provider(conn),
+                stockage_dir=_resoudre_stockage_dir())
+            try:
+                pieces = _executer_avec_contexte_rls(
+                    conn, organization_id,
+                    lambda: pipeline.lister_pieces(
+                        organization_id=organization_id, statut=statut, limite=limite))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"statut": statut, "total": len(pieces),
+                    "pieces": _serialiser_resultat(pieces)}
 
     @router.post("/organisations/{organization_id}/ingestion/pieces/{piece_id}/valider")
     def valider_piece_ia(

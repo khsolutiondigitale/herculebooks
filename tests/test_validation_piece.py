@@ -82,3 +82,29 @@ def test_rejeter_piece(tmp_path):
     conn.row = ("A_REVISER", None)
     assert pipeline.rejeter_piece(organization_id=ORG, piece_id=PIECE) == "REJETEE"
     assert any("REJETEE" in sql for sql, _ in conn.calls)
+
+class _ConnListe(_Conn):
+    def __init__(self, rows):
+        super().__init__(None); self.rows = rows
+    def fetchall(self):
+        return self.rows
+
+def test_lister_pieces_a_reviser(tmp_path):
+    row = (PIECE, "MAIL_IMAP", None, "facture.pdf", "A_REVISER", "FACTURE_ACHAT",
+           "SARL TEST", None, "2026-12-23", "2026-12", Decimal("100.00"),
+           Decimal("20.00"), Decimal("120.00"), "EUR", "AC", "607000",
+           "445660", "401000", Decimal("0.500"), '["SIREN_MANQUANT"]', None,
+           "2026-12-23T10:00:00+00:00")
+    conn = _ConnListe([row])
+    pipeline = PipelineIngestionIA(conn=conn, moteur_compta=_Moteur(),
+                                   stockage_dir=tmp_path)
+    pieces = pipeline.lister_pieces(organization_id=ORG)
+    assert len(pieces) == 1
+    assert pieces[0]["piece_id"] == PIECE
+    assert pieces[0]["anomalies"] == ["SIREN_MANQUANT"]
+    assert conn.calls[0][1] == (str(ORG), "A_REVISER", 50)
+
+def test_lister_statut_inconnu_refuse(tmp_path):
+    pipeline, _, _ = _pipeline(tmp_path, _ligne())
+    with pytest.raises(ValueError, match="STATUT_INCONNU"):
+        pipeline.lister_pieces(organization_id=ORG, statut="A_VERIFIER")

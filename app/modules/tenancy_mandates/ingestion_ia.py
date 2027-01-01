@@ -684,3 +684,38 @@ class PipelineIngestionIA:
             "WHERE id = %s AND organization_id = %s",
             (str(piece_id), str(organization_id)))
         return "REJETEE"
+
+    STATUTS_VALIDES = {"RECUE", "DOUBLON_IGNORE", "BROUILLON_IA", "A_REVISER",
+                       "PRE_VALIDE_AUTO", "VALIDE_EXPERT", "REJETEE", "CONTRE_PASSE"}
+
+    def lister_pieces(self, *, organization_id: UUID, statut: str = "A_REVISER",
+                      limite: int = 50) -> list[dict]:
+        if statut not in self.STATUTS_VALIDES:
+            raise ValueError(f"STATUT_INCONNU:{statut}")
+        limite = max(1, min(int(limite), 200))
+        cur = self.conn.execute(
+            """
+            SELECT id, source_type, source_ref, nom_fichier, statut_traitement,
+                   type_document_ia, fournisseur_nom, fournisseur_siret, date_document,
+                   periode_cible, montant_ht, montant_tva, montant_ttc, devise,
+                   journal_suggere, compte_charge_pcg, compte_tva_pcg, compte_tiers_pcg,
+                   confiance_ia, anomalies_json, ecriture_brouillard_id, created_at
+            FROM pieces_justificatives
+            WHERE organization_id = %s AND statut_traitement = %s
+            ORDER BY created_at DESC LIMIT %s
+            """,
+            (str(organization_id), statut, limite))
+        colonnes = ["piece_id", "source_type", "source_ref", "nom_fichier",
+                    "statut_traitement", "type_document_ia", "fournisseur_nom",
+                    "fournisseur_siret", "date_document", "periode_cible",
+                    "montant_ht", "montant_tva", "montant_ttc", "devise",
+                    "journal_suggere", "compte_charge_pcg", "compte_tva_pcg",
+                    "compte_tiers_pcg", "confiance_ia", "anomalies",
+                    "ecriture_brouillard_id", "created_at"]
+        pieces = []
+        for row in cur.fetchall():
+            piece = dict(zip(colonnes, row))
+            if isinstance(piece["anomalies"], str):
+                piece["anomalies"] = json.loads(piece["anomalies"] or "[]")
+            pieces.append(piece)
+        return pieces
