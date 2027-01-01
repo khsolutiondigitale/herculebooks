@@ -139,6 +139,22 @@ class IngestionPieceRequest(BaseModel):
     auto_creer_brouillard: bool = True
 
 
+class ValidationPieceRequest(BaseModel):
+    acteur_id: UUID
+    montant_ht: str | None = None
+    montant_tva: str | None = None
+    montant_ttc: str | None = None
+    journal: str | None = Field(default=None, max_length=8)
+    periode_cible: str | None = Field(default=None, max_length=16)
+    date_document: str | None = None
+    compte_charge_pcg: str | None = Field(default=None, max_length=16)
+    compte_tva_pcg: str | None = Field(default=None, max_length=16)
+    compte_tiers_pcg: str | None = Field(default=None, max_length=16)
+
+class RejetPieceRequest(BaseModel):
+    acteur_id: UUID
+
+
 class SynchroMailRequest(BaseModel):
     acteur_id: UUID
     periode_cible: str = Field(min_length=1, max_length=16)
@@ -648,7 +664,7 @@ def build_engines_router(
             )
 
             piece_id = getattr(res, "piece_id", None)
-            statut = getattr(res, "statut", None)
+            statut = getattr(res, "statut_traitement", None)
             _tracer_audit(
                 organization_id=organization_id,
                 acteur_id=acteur_id,
@@ -662,6 +678,73 @@ def build_engines_router(
                 },
             )
             return _serialiser_resultat(res)
+
+
+    @router.post("/organisations/{organization_id}/ingestion/pieces/{piece_id}/valider")
+    def valider_piece_ia(
+        organization_id: UUID,
+        piece_id: UUID,
+        payload: ValidationPieceRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    ) -> dict[str, Any]:
+        _verifier_org(organization_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id, authorization=authorization,
+            x_actor_id=x_actor_id, action="ingestion.piece.validate",
+            required=True, acteur_id_payload=payload.acteur_id)
+        assert acteur_id is not None
+        corrections = {k: v for k, v in payload.model_dump().items()
+                       if k != "acteur_id" and v is not None}
+        with tenant_conn_provider(organization_id) as conn:
+            pipeline = PipelineIngestionIA(
+                conn=conn, moteur_compta=ledger_provider(conn),
+                stockage_dir=_resoudre_stockage_dir())
+            try:
+                res = _executer_avec_contexte_rls(
+                    conn, organization_id,
+                    lambda: pipeline.valider_piece(
+                        organization_id=organization_id, acteur_id=acteur_id,
+                        piece_id=piece_id, corrections=corrections))
+            except ValueError as exc:
+                code = 404 if str(exc) == "PIECE_INTROUVABLE" else 409
+                raise HTTPException(status_code=code, detail=str(exc)) from exc
+            _tracer_audit(organization_id=organization_id, acteur_id=acteur_id,
+                          entity_type="piece_justificative", entity_id=str(piece_id),
+                          action="INGESTION_PIECE_VALIDATED",
+                          payload={"corrections": corrections})
+            return _serialiser_resultat(res)
+
+    @router.post("/organisations/{organization_id}/ingestion/pieces/{piece_id}/rejeter")
+    def rejeter_piece_ia(
+        organization_id: UUID,
+        piece_id: UUID,
+        payload: RejetPieceRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    ) -> dict[str, Any]:
+        _verifier_org(organization_id)
+        acteur_id = _resoudre_acteur(
+            organization_id=organization_id, authorization=authorization,
+            x_actor_id=x_actor_id, action="ingestion.piece.reject",
+            required=True, acteur_id_payload=payload.acteur_id)
+        assert acteur_id is not None
+        with tenant_conn_provider(organization_id) as conn:
+            pipeline = PipelineIngestionIA(
+                conn=conn, moteur_compta=ledger_provider(conn),
+                stockage_dir=_resoudre_stockage_dir())
+            try:
+                statut = _executer_avec_contexte_rls(
+                    conn, organization_id,
+                    lambda: pipeline.rejeter_piece(
+                        organization_id=organization_id, piece_id=piece_id))
+            except ValueError as exc:
+                code = 404 if str(exc) == "PIECE_INTROUVABLE" else 409
+                raise HTTPException(status_code=code, detail=str(exc)) from exc
+            _tracer_audit(organization_id=organization_id, acteur_id=acteur_id,
+                          entity_type="piece_justificative", entity_id=str(piece_id),
+                          action="INGESTION_PIECE_REJECTED", payload={})
+            return {"piece_id": str(piece_id), "statut_traitement": statut}
 
     @router.post("/organisations/{organization_id}/mail/boites/{boite_id}/synchroniser")
     def synchroniser_boite_mail(

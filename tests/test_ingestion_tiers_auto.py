@@ -77,14 +77,14 @@ def test_tiers_inconnu_cree_auto_via_siren(tmp_path):
     assert params[6] == "401804096865"        # compte auxiliaire
     assert moteur.lignes[-1].compte_pcg == "401804096865"
     assert res.anomalies == []
-    assert res.statut_traitement == "EXTRAITE_AUTO_BROUILLARD"
+    assert res.statut_traitement == "PRE_VALIDE_AUTO"
 
 def test_siren_manquant_bloque(tmp_path):
     extraction = dict(_BASE, fournisseur_siren=None)
     res, conn, moteur = _ingerer(tmp_path, extraction)
     assert "SIREN_MANQUANT" in res.anomalies
     assert moteur.lignes is None
-    assert res.statut_traitement == "A_VERIFIER"
+    assert res.statut_traitement == "A_REVISER"
 
 
 def test_conflit_tiers_recupere_id_existant(tmp_path):

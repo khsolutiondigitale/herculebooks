@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import hashlib
 import json
@@ -75,7 +75,7 @@ def construire_lignes_ventilees(*, journal, est_avoir, ht, tva_val, ttc,
 
 
 class ExtracteurDocumentIA(Protocol):
-    """Adaptateur IA/OCR (remplaçable par Vision/LLM ou mock déterministe en test)."""
+    """Adaptateur IA/OCR (remplaÃ§able par Vision/LLM ou mock dÃ©terministe en test)."""
 
     def extraire(
         self,
@@ -89,7 +89,7 @@ class ExtracteurDocumentIA(Protocol):
 
 @dataclass
 class ExtracteurHeuristiqueIA:
-    """Extracteur déterministe + règles comptables (fallback sans appel réseau)."""
+    """Extracteur dÃ©terministe + rÃ¨gles comptables (fallback sans appel rÃ©seau)."""
 
     def extraire(
         self,
@@ -217,7 +217,7 @@ class ExtracteurHeuristiqueIA:
                 ht = (ttc / Decimal("1.20")).quantize(QUANT_CENT)
                 tva = (ttc - ht).quantize(QUANT_CENT)
 
-        # Comptes PCG suggérés
+        # Comptes PCG suggÃ©rÃ©s
         if "CARBURANT" in upper or "ESSENCE" in upper or "GAZOLE" in upper:
             compte_charge = "606120"
         elif any(m in upper for m in ("VITRAGE", "PARE-BRISE", "PIECE", "GLASS", "AUTOMOTIVE")):
@@ -336,7 +336,7 @@ class ResultatIngestion:
 
 
 class PipelineIngestionIA:
-    """Orchestre dédup SHA-256, stockage, extraction IA et création auto d'écriture brouillard."""
+    """Orchestre dÃ©dup SHA-256, stockage, extraction IA et crÃ©ation auto d'Ã©criture brouillard."""
 
     def __init__(
         self,
@@ -502,7 +502,7 @@ class PipelineIngestionIA:
             anomalies.append("CONFIANCE_SOUS_SEUIL")
 
         ecriture_id: UUID | None = None
-        statut = "A_VERIFIER"
+        statut = "A_REVISER"
 
         if (
             auto_creer_brouillard
@@ -536,7 +536,7 @@ class PipelineIngestionIA:
                 piece_ref=source_ref or nom_fichier[:128],
             )
             ecriture_id = ecriture.id
-            statut = "EXTRAITE_AUTO_BROUILLARD"
+            statut = "PRE_VALIDE_AUTO"
 
         self.conn.execute(
             """
@@ -594,3 +594,93 @@ class PipelineIngestionIA:
             anomalies=anomalies,
             deja_existante=False,
         )
+
+    def valider_piece(self, *, organization_id: UUID, acteur_id: UUID,
+                      piece_id: UUID, corrections: dict | None = None) -> ResultatIngestion:
+        corrections = corrections or {}
+        row = self.conn.execute(
+            """
+            SELECT statut_traitement, type_document_ia, fournisseur_nom, date_document,
+                   periode_cible, montant_ht, montant_tva, montant_ttc, journal_suggere,
+                   compte_charge_pcg, compte_tva_pcg, compte_tiers_pcg, confiance_ia,
+                   anomalies_json, extraction_brute_json, ecriture_brouillard_id,
+                   sha256_hash, nom_fichier, source_ref
+            FROM pieces_justificatives
+            WHERE id = %s AND organization_id = %s
+            """,
+            (str(piece_id), str(organization_id)),
+        ).fetchone()
+        if row is None:
+            raise ValueError("PIECE_INTROUVABLE")
+        (statut, type_doc, fournisseur, date_doc, periode, ht, tva, ttc, journal,
+         compte_charge, compte_tva, compte_tiers, confiance, anomalies,
+         extraction, ecriture_existante, sha, nom_fichier, source_ref) = row
+        if ecriture_existante:
+            raise ValueError("PIECE_DEJA_COMPTABILISEE")
+        if statut not in {"A_REVISER", "RECUE", "BROUILLON_IA"}:
+            raise ValueError(f"STATUT_NON_VALIDABLE:{statut}")
+        if isinstance(extraction, str):
+            extraction = json.loads(extraction or "{}")
+        if isinstance(anomalies, str):
+            anomalies = json.loads(anomalies or "[]")
+
+        def _dec(cle, actuel):
+            v = corrections.get(cle, actuel)
+            return Decimal(str(v)) if v is not None else None
+
+        ht_c, tva_c, ttc_c = _dec("montant_ht", ht), _dec("montant_tva", tva), _dec("montant_ttc", ttc)
+        if ht_c is None or ttc_c is None:
+            raise ValueError("MONTANTS_MANQUANTS")
+        journal = corrections.get("journal") or journal or ("VE" if type_doc == "FACTURE_VENTE" else "AC")
+        if journal not in {"AC", "VE"}:
+            raise ValueError(f"JOURNAL_NON_VALIDABLE:{journal}")
+        periode = corrections.get("periode_cible") or periode
+        if not periode:
+            raise ValueError("PERIODE_MANQUANTE")
+        date_doc = corrections.get("date_document") or date_doc
+        if isinstance(date_doc, str):
+            date_doc = date.fromisoformat(date_doc)
+        montants_corriges = any(k in corrections for k in ("montant_ht", "montant_tva", "montant_ttc"))
+        lignes_tva = None if montants_corriges else extraction.get("lignes_tva")
+
+        lignes = construire_lignes_ventilees(
+            journal=journal, est_avoir=(type_doc == "AVOIR"), ht=ht_c,
+            tva_val=(tva_c or Decimal("0.00")).quantize(QUANT_CENT), ttc=ttc_c,
+            compte_charge=corrections.get("compte_charge_pcg") or compte_charge or "606400",
+            compte_tva=corrections.get("compte_tva_pcg") or compte_tva or ("445660" if journal == "AC" else "445710"),
+            compte_tiers=corrections.get("compte_tiers_pcg") or compte_tiers or ("401000" if journal == "AC" else "411000"),
+            nom_tiers=fournisseur, nom_fichier=nom_fichier, lignes_tva=lignes_tva)
+        ecriture = self.moteur_compta.creer_ecriture(
+            organization_id=organization_id, acteur_id=acteur_id, journal_code=journal,
+            periode=periode, date_ecriture=date_doc,
+            libelle=f"[VALIDE] {type_doc} - {fournisseur or nom_fichier}"[:255],
+            lignes=lignes, piece_ref=source_ref or nom_fichier[:128])
+        self.conn.execute(
+            """
+            UPDATE pieces_justificatives
+            SET statut_traitement = 'VALIDE_EXPERT', ecriture_brouillard_id = %s,
+                montant_ht = %s, montant_tva = %s, montant_ttc = %s,
+                journal_suggere = %s, periode_cible = %s, updated_at = NOW()
+            WHERE id = %s AND organization_id = %s
+            """,
+            (str(ecriture.id), ht_c, tva_c, ttc_c, journal, periode,
+             str(piece_id), str(organization_id)))
+        return ResultatIngestion(
+            piece_id=piece_id, sha256_hash=sha, statut_traitement="VALIDE_EXPERT",
+            confiance_ia=Decimal(str(confiance)), ecriture_brouillard_id=ecriture.id,
+            anomalies=list(anomalies))
+
+    def rejeter_piece(self, *, organization_id: UUID, piece_id: UUID) -> str:
+        row = self.conn.execute(
+            "SELECT statut_traitement, ecriture_brouillard_id FROM pieces_justificatives "
+            "WHERE id = %s AND organization_id = %s",
+            (str(piece_id), str(organization_id))).fetchone()
+        if row is None:
+            raise ValueError("PIECE_INTROUVABLE")
+        if row[1]:
+            raise ValueError("PIECE_DEJA_COMPTABILISEE")
+        self.conn.execute(
+            "UPDATE pieces_justificatives SET statut_traitement = 'REJETEE', updated_at = NOW() "
+            "WHERE id = %s AND organization_id = %s",
+            (str(piece_id), str(organization_id)))
+        return "REJETEE"
